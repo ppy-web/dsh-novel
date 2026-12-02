@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { ROUTES } from '../../shared/wire.js'
-import type { TtsSourceInfo, TtsSourcesView } from '../../shared/wire.js'
+import type { TtsSourcesView } from '../../shared/wire.js'
 import { describeError } from '../app/api.js'
 import { useCopy } from '../copy/index.js'
 
@@ -21,15 +21,15 @@ export function useTtsSources(
   open: boolean,
   apiGet: <T>(path: string) => Promise<T>,
   pushError: (message: string) => void,
-): TtsSourceInfo[] | null {
+): TtsSourcesView | null {
   const t = useCopy()
-  const [sources, setSources] = useState<TtsSourceInfo[] | null>(null)
+  const [sources, setSources] = useState<TtsSourcesView | null>(null)
 
   useEffect(() => {
     if (!open) return
     let alive = true
     void apiGet<TtsSourcesView>(ROUTES.ttsSources.path).then(
-      (view) => { if (alive) setSources(view.sources) },
+      (view) => { if (alive) setSources(view) },
       (error: unknown) => {
         if (!alive) return
         setSources(null)                       // 失败不留旧清单：按「不知道音色」渲染，下次重试

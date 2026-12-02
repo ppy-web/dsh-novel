@@ -195,19 +195,26 @@ export class DirectBranch implements PlaybackBranch {
 export function createListenBranches(
   outputs: { bytes: BytesListenOutput; direct: DirectListenOutput },
   awaitVoices: () => Promise<boolean>,
+  clock: DramaClock = {
+    now: () => Date.now(),
+    after: (ms, cb) => { const timer = setTimeout(cb, ms); return () => { clearTimeout(timer) } },
+  },
 ): ListenBranches {
   // 互相持有引用是为了起播时静音另一条分支；只被闭包引用，落到调用那一刻时两边都已就绪
   const bytes: BytesBranch = new BytesBranch(outputs.bytes, () => direct)
+  const drama = new DramaBranch(bytes, rate => outputs.bytes.setPlaybackRate?.(rate), clock)
   const direct: DirectBranch = new DirectBranch(outputs.direct, {
     awaitVoices,
-    peer: () => bytes,
+    peer: () => drama,
   })
   return {
-    branch: (mode) => (mode === 'direct' ? direct : bytes),
+    branch: (mode) => mode === 'drama' ? drama : mode === 'direct' ? direct : bytes,
     held: () => direct.held() || bytes.held(),
     // 暂停必须收口到两条：切引擎的窗口里旧介质可能还在响（新分支要等回执才静音对侧）
-    pauseAll: () => { bytes.pause(); direct.pause() },
-    stopAll: () => { direct.stop(); bytes.stop() },
-    releaseAll: () => { direct.release(); bytes.release() },
+    pauseAll: () => { drama.pause(); direct.pause() },
+    stopAll: () => { direct.stop(); drama.stop() },
+    releaseAll: () => { direct.release(); drama.release() },
   }
 }
+import { DramaBranch } from './drama-branch.js'
+import type { DramaClock } from './drama-branch.js'

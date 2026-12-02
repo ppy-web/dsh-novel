@@ -114,6 +114,7 @@ import { SETTINGS_ICON, TtsSettingsNote, TtsSettingsPanel, TtsSettingsRows, cycl
 import { classifyFollow } from '../../tts/follow-controller.js'
 import { TtsProgressLine } from '../../tts/TtsProgressLine.js'
 import { useTtsSources } from '../../tts/use-tts-sources.js'
+import { DramaPlaybackNotice } from '../../tts/DramaSpeaker.js'
 import { MoyuPreviewPane, PathLabel } from './moyu-preview.js'
 import { MoyuTrajectory } from './moyu-trajectory.js'
 import type { MoyuTrajectoryEvent, MoyuTrajectoryTurn } from './moyu-trajectory.js'
@@ -1263,7 +1264,8 @@ export function MoyuStage(props: MoyuStageProps): ReactNode {
   // 段读数与段滑杆不在这一面（ADR-0125）。
   const listenFace = listenFaceOf(tts)
   const listenTimer = useTimerReadout(tts, t)
-  const listenSources = useTtsSources(listenPanelOpen, apiGet, (message: string) => onTtsError(new Error(message)))
+  const reportListenSources = useCallback((message: string) => { onTtsError(new Error(message)) }, [onTtsError])
+  const listenSources = useTtsSources(listenPanelOpen, apiGet, reportListenSources)
   // 工作区会话草稿的服务层：宿主公开面缺席＝选择行隐藏、输入不可用，不炸面板。
   const hostPort = useStore(moyuHostStore).port
   const workspace = useStore(moyuWorkspaceStore)
@@ -2762,7 +2764,7 @@ export function MoyuStage(props: MoyuStageProps): ReactNode {
                 <div className="novel-moyu-listen">
                   {listenPanelOpen && (
                     <TtsSettingsPanel label={t('tts.settings')} onClose={() => { setListenPanelOpen(false) }}>
-                      <TtsSettingsRows sources={listenSources} surface="bar" />
+                      <TtsSettingsRows sources={listenSources?.sources ?? null} studio={listenSources?.hostStudio} surface="bar" />
                       <div className="novel-tts-group">
                         <div className="novel-tts-actions">
                           <button type="button" className="novel-chip" onClick={() => { resumeFollow(); void playFromReadingPosition().catch(reportTtsError) }}>{t('tts.fromReading')}</button>
@@ -2779,6 +2781,10 @@ export function MoyuStage(props: MoyuStageProps): ReactNode {
                     : !listenFace.hasSegments
                       ? <div className="novel-moyu-listen-hint">{t('tts.emptyChapter')}</div>
                       : null}
+                  {tts.listenMode === 'drama' ? <div className="novel-drama-moyu-line">
+                    <DramaPlaybackNotice state={tts} />
+                    {tts.activeSpeaker === null ? null : <span>{tts.activeSpeaker.cueText}</span>}
+                  </div> : null}
                   <div className="novel-moyu-listen-controls">
                     <button type="button" className="novel-moyu-listen-btn" aria-label={t('tts.prevParagraph')} onClick={() => { void skipParagraph(-1).catch(reportTtsError) }}><ChevronLeftIcon /></button>
                     <button type="button" className="novel-moyu-listen-btn" aria-label={listenFace.busy ? t('tts.pause') : t('tts.play')} onClick={() => { if (listenFace.busy) pauseListening(); else resumeListening() }}><PlayIcon pause={listenFace.busy} /></button>

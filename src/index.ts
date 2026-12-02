@@ -10,6 +10,7 @@ import { readSystemProxy, redactProxyUrl, resolveProxyUrl } from './services/htt
 import { ReadingService } from './services/reading/reading.js'
 import { novelDir } from './services/cache/storage.js'
 import { normalizeSpeechSynthesis } from './services/tts/tts-cordis.js'
+import { normalizeSpeechStudio } from './services/tts/tts-studio-cordis.js'
 import { NOVEL_API_PREFIX } from './shared/wire.js'
 import { registerTools } from './tools/tools.js'
 
@@ -140,6 +141,17 @@ export function apply(ctx: Context, config?: NovelConfig): void {
     return
   }
   const c = ctx as unknown as NovelContext
+  // The current host associates connection.authentication with Connection's public methods.
+  // Scope that dependency to callers of admit so older hosts and custom profiles can still mount.
+  let admissionContext = ctx
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['connection', 'connection.authentication'], child => {
+      child.effect(() => {
+        admissionContext = child
+        return () => { if (admissionContext === child) admissionContext = ctx }
+      })
+    })
+  }
 
   // 日志 = console + ctx.logger 双腿：ctx.logger 只进 ring buffer 且缺省闸吞 warn/debug，只走它会让 warn 进不了
   // 宿主面、本机 stdout 也暗。console 腿保本机可见性；Error 原样进 stderr 才保住栈形，logger 腿才成形。
@@ -238,6 +250,7 @@ export function apply(ctx: Context, config?: NovelConfig): void {
           const service = ctx.get('speechSynthesis')
           return service ? normalizeSpeechSynthesis(service) : undefined
         },
+        speechStudio: () => normalizeSpeechStudio(ctx.get('speechStudio')),
       },
     })
     return { service }
@@ -272,7 +285,7 @@ export function apply(ctx: Context, config?: NovelConfig): void {
       // README 承诺的 curl 与健康检查在任何宿主线上都保持同一结果；来源判据仍归 createApiHandler 的 fence。
       auth: 'anonymous',
       handler: async (req: IncomingMessage, res: ServerResponse) => {
-        const verdict = identityVerdict(connectionOf(ctx), req)
+        const verdict = identityVerdict(connectionOf(admissionContext), req)
         if (verdict !== 'allow') {
           res.setHeader('cache-control', 'no-store')
           writeError(res, verdict === 'deny'

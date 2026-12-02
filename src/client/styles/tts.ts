@@ -35,7 +35,7 @@ export const TTS_CSS = `
     left: var(--novel-sp-2); right: var(--novel-sp-2);
     padding: 3px 8px 4px; gap: 2px 4px;
   }
-  .novel-rdr.is-paged .novel-tts-bar:not([data-empty-chapter="true"]) .novel-tts-now { display: none; }
+  .novel-rdr.is-paged .novel-tts-bar:not([data-empty-chapter="true"]):not([data-listen-mode="drama"]) .novel-tts-now { display: none; }
 }
 /* 控制器层强制深色：整条让回宿主暗底（与 .novel-rdr-bar.novel-dark 同一档） */
 .novel-tts-bar.novel-dark {
@@ -64,6 +64,46 @@ export const TTS_CSS = `
 .novel-tts-seg { font-size: var(--novel-fs-xs); opacity: .62; font-variant-numeric: tabular-nums; }
 .novel-tts-preview {
   font-size: var(--novel-fs-sm); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.novel-drama-mode,
+.novel-drama-bar-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 5px 8px; }
+.novel-drama-shortcut {
+  background: transparent; border: 0; color: inherit; font: inherit;
+  font-size: var(--novel-fs-xs); padding: 2px 3px; cursor: pointer;
+}
+.novel-drama-shortcut:hover { text-decoration: underline; }
+.novel-drama-speaker {
+  display: inline-flex; gap: 5px; align-items: center; min-width: 0;
+  font-size: var(--novel-fs-xs); font-weight: 600; line-height: 1.4;
+}
+.novel-drama-speaker > :last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.novel-drama-dot {
+  width: 7px; height: 7px; border-radius: 50%; flex: none;
+  background: var(--novel-brand);
+}
+.novel-drama-notice { color: var(--novel-text-2); font-size: var(--novel-fs-xs); line-height: 1.5; }
+.novel-tts-mini-body > .novel-drama-speaker,
+.novel-tts-mini-body > .novel-drama-notice { display: flex; margin-bottom: 3px; }
+.novel-drama-moyu-line { min-width: 0; display: flex; gap: 6px; align-items: baseline; padding: 2px 6px; }
+.novel-drama-moyu-line > :last-child:not(:first-child) {
+  font-size: var(--novel-fs-xs); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0;
+}
+.novel-drama-dialog.novel-modal {
+  margin: auto; padding: 14px 16px; width: min(520px, calc(100vw - 32px));
+  max-height: min(76vh, 620px); color: var(--novel-text); overflow-y: auto; touch-action: auto;
+}
+.novel-drama-dialog::backdrop { background: rgba(0, 0, 0, .38); }
+.novel-drama-cast-list { list-style: none; padding: 0; margin: 0; }
+.novel-drama-cast-row { padding: 10px 0; border-bottom: 1px solid var(--novel-border-faint); display: grid; gap: 6px; }
+.novel-drama-cast-row:last-child { border-bottom: 0; }
+.novel-drama-cast-name { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 8px; }
+.novel-drama-cast-name small { color: var(--novel-text-2); font-size: var(--novel-fs-xs); }
+.novel-drama-cast-field { display: grid; align-items: center; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
+.novel-drama-alias { display: flex; align-items: center; min-width: 0; gap: 6px; font-size: var(--novel-fs-xs); }
+.novel-drama-alias > span { white-space: nowrap; }
+.novel-drama-alias input {
+  min-width: 0; width: 100%; flex: 1; padding: 5px 6px; color: var(--novel-text); background: var(--novel-layer-2);
+  border: 1px solid var(--novel-border); border-radius: var(--novel-r-sm);
 }
 .novel-tts-chips { display: flex; align-items: center; gap: 2px; flex: none; }
 /* 听书选中态 / 设置开关的回显色跟纸走（跟读字色，ReaderView 现算）；brand 只在强制深色那一档回退。 */

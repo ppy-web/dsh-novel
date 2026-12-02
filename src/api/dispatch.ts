@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Readable } from 'node:stream'
+import { once } from 'node:events'
 import type { ReadingService } from '../services/reading/reading.js'
 import { DEFAULT_EXPORT_DELAY_MS } from '../services/local/export.js'
 import { BookNotOnShelfError } from '../services/http/errors.js'
@@ -12,7 +13,7 @@ import type { FenceDenial } from './wire.js'
 import { BODY, NOVEL_API_PREFIX, PARAMS, readBodies } from '../shared/wire.js'
 import { BodyShapeError } from '../shared/wire.js'
 import type {
-  AiSearchReceipt, AuthSavedReceipt, BatchRemoved, BatchUpdated, EnabledReceipt, ExploreSnapshot,
+  AiSearchReceipt, AuthSavedReceipt, BatchRemoved, BatchUpdated, DramaAdaptationEvent, EnabledReceipt, ExploreSnapshot,
   HealthReport, JobEnvelope, JobState, RemoveReceipt, RunLoginReceipt, SearchJobSnapshot,
 } from '../shared/wire.js'
 import { matchRoute } from './routes.js'
@@ -340,31 +341,19 @@ const HANDLERS: { [K in RouteName]: (ctx: HandlerCtx) => void | Promise<void> } 
     writeOk(res, await service.getLocalImportWarnings(id))
   },
   // ── 听书面（引擎源 / 段合成 / 音频读口 / 引擎订阅）──────────────────────
-  ttsSources: ({ res, service }) => {
+  ttsSources: async ({ res, service }) => {
     // 引擎源清单 + 宿主服务健康；展示名只属于订阅数据，「为什么不在」由 hostSpeech 回答。
-    writeOk(res, service.ttsSourcesView())
+    writeOk(res, await service.ttsSourcesWithStudio())
   },
   ttsSynthesize: async ({ req, res, service }) => {
     // 段合成：回执带缓存键（字节另走 ttsAudio）；失败经 classify 落 400/502/503，不泄漏堆栈
     const body = await readJsonBody<Record<string, unknown> | null>(req, null)
     const p = readBodies.ttsSynthesize(body)
     // 断连即取消（跳段/停止/关页都不该让上游念完计费）；监听挂上后立刻补查已断连——读 body 期间可能已走（同 `pipeBinary`）。
-    const ctrl = new AbortController()
-    const gone = (): void => { ctrl.abort() }
-    res.on('close', gone)
-    if (res.destroyed) ctrl.abort()
-    try {
-      const receipt = await service.ttsSynthesize(p, { signal: ctrl.signal })
-      // 回执与写响应之间还有窗口：客户端可能已走，写已关闭响应会抛 WriteAfterEnd；断连那发不用写，也不进错误径。
-      if (ctrl.signal.aborted) return
-      writeOk(res, receipt)
-    } catch (e) {
-      // 调用方已走：没有读者，错误信封无处可写（作废不是故障）
-      if (ctrl.signal.aborted) return
-      throw e
-    } finally {
-      res.off('close', gone)
-    }
+    await withClientSignal(res, async signal => {
+      const receipt = await service.ttsSynthesize(p, { signal })
+      if (!signal.aborted) writeOk(res, receipt)
+    })
   },
   ttsEngines: ({ res, service }) => {
     // 引擎订阅清单（公共投影已剥凭据）——导出 JSON 由 client 用这份数据自组，没有后端导出路由
@@ -383,6 +372,87 @@ const HANDLERS: { [K in RouteName]: (ctx: HandlerCtx) => void | Promise<void> } 
     if (audio === null) throw new ApiError('音频不存在或已过期', 404, 'NotFound')
     pipeBinary(res, audio, `合成音频（${key}）`)
   },
+  ttsStudioRoles: async ({ res, service }) => { writeOk(res, await service.ttsStudioRoles()) },
+  ttsStudioPreview: async ({ req, res, service }) => {
+    const input = readBodies.ttsStudioPreview(await readJsonBody<Record<string, unknown> | null>(req, null))
+    await withClientSignal(res, async signal => {
+      const wav = await service.ttsStudioPreview(input, signal)
+      if (signal.aborted) return
+      res.writeHead(200, { ...resourceHeaders('audio/wav', wav.length), 'cache-control': 'no-store' })
+      res.end(wav)
+    })
+  },
+  ttsDramaCast: async ({ res, url, service }) => {
+    writeOk(res, await service.ttsDrama().cast(requireQuery(url, PARAMS.bookKey)))
+  },
+  ttsDramaCastPut: async ({ req, res, service }) => {
+    const edit = readBodies.ttsDramaCastPut(await readJsonBody<Record<string, unknown> | null>(req, null))
+    writeOk(res, await service.ttsDrama().editCast(edit))
+  },
+  ttsDramaAdapt: async ({ req, res, service }) => {
+    const input = readBodies.ttsDramaAdapt(await readJsonBody<Record<string, unknown> | null>(req, null))
+    await withClientSignal(res, signal => writeDramaEvents(res, service.ttsDrama().adapt(input, signal), signal))
+  },
+  ttsDramaRecast: async ({ req, res, service }) => {
+    const input = readBodies.ttsDramaRecast(await readJsonBody<Record<string, unknown> | null>(req, null))
+    await withClientSignal(res, async signal => {
+      await service.ttsDrama().recast(input, signal)
+      if (!signal.aborted) writeOk(res, null)
+    })
+  },
+  ttsDramaSynthesize: async ({ req, res, service }) => {
+    const input = readBodies.ttsDramaSynthesize(await readJsonBody<Record<string, unknown> | null>(req, null))
+    await withClientSignal(res, async signal => {
+      const receipt = await service.ttsDramaSynthesize(input, signal)
+      if (!signal.aborted) writeOk(res, receipt)
+    })
+  },
+  ttsDramaArchive: async ({ req, res, service }) => {
+    const input = readBodies.ttsDramaArchive(await readJsonBody<Record<string, unknown> | null>(req, null))
+    await withClientSignal(res, async signal => {
+      const receipt = await service.ttsDrama().archive(input, signal)
+      if (!signal.aborted) writeOk(res, receipt)
+    })
+  },
+  ttsDramaArchiveStatus: async ({ res, url, service }) => {
+    const sourceId = requireQuery(url, PARAMS.sourceId)
+    const bookKey = requireQuery(url, PARAMS.bookKey)
+    const chapterIndex = Number(requireQuery(url, PARAMS.index))
+    if (!Number.isSafeInteger(chapterIndex) || chapterIndex < 0) throw new ApiError('index 需为非负整数', 400, 'BadRequest')
+    await withClientSignal(res, async signal => {
+      const archive = await service.ttsDrama().archiveInfo({ sourceId, bookKey, chapterIndex }, signal)
+      if (!signal.aborted) writeOk(res, archive)
+    })
+  },
+}
+
+async function withClientSignal(res: ServerResponse, run: (signal: AbortSignal) => Promise<void>): Promise<void> {
+  const controller = new AbortController()
+  const close = (): void => { controller.abort() }
+  res.on('close', close)
+  if (res.destroyed) close()
+  try {
+    if (!controller.signal.aborted) await run(controller.signal)
+  } catch (error) {
+    if (!controller.signal.aborted) throw error
+  } finally {
+    res.off('close', close)
+  }
+}
+
+async function writeDramaEvents(res: ServerResponse, events: AsyncIterable<DramaAdaptationEvent>, signal: AbortSignal): Promise<void> {
+  try {
+    for await (const event of events) {
+      if (signal.aborted || res.destroyed) return
+      if (!res.headersSent) res.writeHead(200, { ...SSE_HEADERS, 'cache-control': 'no-store, no-transform' })
+      if (!res.write(`data: ${JSON.stringify(event)}\n\n`)) await once(res, 'drain', { signal })
+    }
+    if (!signal.aborted) res.end()
+  } catch (error) {
+    if (!res.headersSent || signal.aborted) throw error
+    log.warn('章节编排中断', error)
+    res.end(`data: ${JSON.stringify({ type: 'error', code: 'studio-adaptation-failed' } satisfies DramaAdaptationEvent)}\n\n`)
+  }
 }
 
 /** 8 条参数路由的穷尽分发表（键集由 `ParamRouteName` 逼）：`params` 里是 `:` 段的原值。 */

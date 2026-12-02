@@ -86,7 +86,7 @@ async function request<T>(path: string, method: string, body?: unknown, signal?:
   return unwrap(await jsonOf(res), res.status) as T
 }
 
-export function apiGet<T>(path: string): Promise<T> { return request<T>(path, 'GET') }
+export function apiGet<T>(path: string, signal?: AbortSignal): Promise<T> { return request<T>(path, 'GET', undefined, signal) }
 export function apiSend<T>(target: RouteTarget<WriteMethod>, body?: unknown, signal?: AbortSignal): Promise<T> {
   return request<T>(target.path, target.method, body, signal)
 }
@@ -102,6 +102,17 @@ export async function apiUpload<T>(pathWithQuery: string, body: Blob): Promise<T
   return unwrap(await jsonOf(res), res.status) as T
 }
 
+export async function apiBinary(target: RouteTarget<WriteMethod>, body: unknown, signal: AbortSignal): Promise<Blob> {
+  let res: Response
+  try {
+    res = await fetch(PREFIX + target.path, {
+      method: target.method, body: JSON.stringify(body), headers: { 'content-type': 'application/json' }, signal,
+    })
+  } catch (error) { throw networkErrorOf(error) }
+  if (!res.ok) unwrap(await jsonOf(res), res.status)
+  return res.blob()
+}
+
 /**
  * SSE 读流：起一条事件流，每帧把 `data:` 原文交给 `onFrame`；流正常结束 resolve、连不上 / 断线 / abort
  * 则 reject（调用方据此回落快照轮询）。不用 `EventSource`：它自带重连与 `Last-Event-ID`，等于把游标交给
@@ -112,24 +123,33 @@ export async function apiEventStream(
   pathWithQuery: string,
   onFrame: (data: string) => void,
   signal: AbortSignal,
+  write?: { target: RouteTarget<WriteMethod>; body: unknown },
 ): Promise<void> {
-  const res = await fetch(PREFIX + pathWithQuery, { signal, headers: { accept: 'text/event-stream' } })
+  const res = await fetch(PREFIX + pathWithQuery, write === undefined
+    ? { signal, headers: { accept: 'text/event-stream' } }
+    : { signal, method: write.target.method, body: JSON.stringify(write.body), headers: { accept: 'text/event-stream', 'content-type': 'application/json' } })
+  if (write !== undefined && !res.ok) unwrap(await jsonOf(res), res.status)
   if (!res.ok || res.body === null) {
     throw new ApiClientError('NetworkError', res.status, `事件流不可用（HTTP ${res.status}）`, undefined, 'stream-unavailable')
   }
   const reader = res.body.getReader()
   const decoder = new TextDecoder()
   let buf = ''
-  for (;;) {
-    const { value, done } = await reader.read()
-    if (done) return
-    buf += decoder.decode(value, { stream: true })
-    let at = buf.indexOf('\n\n')
-    while (at >= 0) {
-      frameOf(buf.slice(0, at), onFrame)
-      buf = buf.slice(at + 2)
-      at = buf.indexOf('\n\n')
+  try {
+    for (;;) {
+      const { value, done } = await reader.read()
+      if (done) return
+      buf += decoder.decode(value, { stream: true })
+      let at = /\r?\n\r?\n/u.exec(buf)
+      while (at !== null) {
+        frameOf(buf.slice(0, at.index).replace(/\r\n/gu, '\n'), onFrame)
+        buf = buf.slice(at.index + at[0].length)
+        at = /\r?\n\r?\n/u.exec(buf)
+      }
     }
+  } finally {
+    void reader.cancel().catch(() => undefined)
+    reader.releaseLock()
   }
 }
 

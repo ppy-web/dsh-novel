@@ -12,7 +12,7 @@ import { NOVEL_GLYPH_PATH, NOVEL_GLYPH_VIEWBOX } from './app/novel-glyph.js'
 import { attachMoyuHost, moyuHostPortOf, restoreMoyuWorkspaceBinding, watchMoyuHostServices, watchMoyuLaunchFaces } from './moyu/host.js'
 import { watchMoyuDraftLifecycle } from './moyu/draft.js'
 import { TtsMiniBar } from './tts/TtsMiniBar.js'
-import { disposeTtsPlayer, installTtsDefaults, watchDirectVoices } from './tts/player.js'
+import { disposeTtsPlayer, installTtsDefaults, installTtsPlaybackFocus, watchDirectVoices } from './tts/player.js'
 import { createLiveRefSource, createSettingsSnapshotSource } from './tts/tts-defaults-host.js'
 import type { SettingsSnapshotSource } from './tts/tts-defaults-host.js'
 import { NovelStatusOverlay } from './app/views/NovelStatusOverlay.js'
@@ -121,6 +121,10 @@ export function apply(ctx: Context, config?: unknown): void {
   // 旧模块里的单例与正在放的 Audio 不会自己消失——不收口就是没有控制面的幽灵朗读。
   // 视图卸载不走这里：常驻播放层跨面板卸载存活（`ADR-0072`）。
   ctx.effect(() => () => { disposeTtsPlayer() }, 'dsh-novel: tts playback')
+  ctx.effect(() => installTtsPlaybackFocus(() => {
+    const player = ctx.get('xiaomiMimoTts') as { stop?: () => void } | undefined
+    player?.stop?.()
+  }), 'dsh-novel: tts audio focus')
   // 全局面板双注册（同 id/key `NOVEL_PANEL_ID`，必须同批——官方契约：选中缺失的 main entry 会抛）
   ctx.effect(() => slots.inject('sidebar.panellist', () => slots.register(
     { name: 'sidebar.panellist', id: NOVEL_PANEL_ID, order: 20, label: () => t('nav.panel') },

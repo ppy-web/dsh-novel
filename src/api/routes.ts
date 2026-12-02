@@ -39,12 +39,13 @@ const NO_PARAMS: readonly string[] = []
 export function matchRoute(method: string, segs: readonly string[]): Match {
   const path = segs.join('/')
   // ① 静态：路径对上即定案（方法不符也不落到参数表）
+  let staticMismatch: Match = null
   for (const [name, target] of Object.entries(ROUTES)) {
     if (target.path !== path) continue
-    return target.method === method
-      ? { kind: 'hit', route: name as RouteName, params: NO_PARAMS }
-      : { kind: 'method-mismatch', expectedMethod: target.method, pathForMessage: target.path }
+    if (target.method === method) return { kind: 'hit', route: name as RouteName, params: NO_PARAMS }
+    staticMismatch ??= { kind: 'method-mismatch', expectedMethod: target.method, pathForMessage: target.path }
   }
+  if (staticMismatch !== null) return staticMismatch
   // ② 参数模式：按声明序逐一试，同模式路径的多个方法变体各自按方法匹配
   let mismatch: Match = null
   for (const name of Object.keys(paramOps) as ParamRouteName[]) {

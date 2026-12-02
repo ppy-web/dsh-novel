@@ -23,7 +23,7 @@ import { SearchJobs } from '../sources/search-job.js'
 import type { JobHost } from '../jobs/job-holder.js'
 import type { ImportFile, JobState } from '../local/import-job.js'
 import { SourceIntake } from '../local/intake.js'
-import { LOCAL_SOURCE_ID, LocalBooks } from '../local/localbooks.js'
+import { LOCAL_SOURCE_ID, LocalBooks, isLocalBookKey } from '../local/localbooks.js'
 import type { LocalResource } from '../local/localbooks.js'
 import { LocalLifecycle } from '../local/local-lifecycle.js'
 import type { NormalizeIssue } from '../sources/normalize.js'
@@ -46,6 +46,12 @@ import type { AudioResource } from '../tts/tts-cache.js'
 import { TtsEngineRegistry } from '../tts/tts-engines.js'
 import { TtsService } from '../tts/tts.js'
 import type { NormalizedSpeechSynthesis } from '../tts/tts.js'
+import { absentStudio } from '../tts/tts-studio-cordis.js'
+import type { SpeechStudioGetter } from '../tts/tts-studio-cordis.js'
+import { BookCastRegistry } from '../tts/book-cast.js'
+import { DramaScriptCache } from '../tts/drama-script-cache.js'
+import { DramaOrchestrator } from '../tts/drama-orchestrator.js'
+import type { DramaSynthesizeRequest, StudioPreviewRequest } from '../../shared/wire.js'
 import type { NovelSource, SourceAuth } from '../types.js'
 import type { ValueSource } from '../sources/value-source.js'
 
@@ -78,7 +84,7 @@ export interface ReadingServiceOptions extends ReadingTuning {
   /** 出站代理（Node 的 fetch 不读系统代理）；null/缺省 = 直连。getter 形态供配置页热改，读值时机归 fetcher。 */
   proxyUrl?: ValueSource<string | null>
   /** 听书面的外部读数：cordis `speechSynthesis` 的活 getter（每次用到时重查——服务可能动态卸装）。缺省 = 恒缺席。 */
-  tts?: { speechSynthesis?: () => NormalizedSpeechSynthesis | undefined }
+  tts?: { speechSynthesis?: () => NormalizedSpeechSynthesis | undefined; speechStudio?: SpeechStudioGetter }
 }
 
 /** 可选的调参键按需建键：显式 `undefined` 与「没有这个键」在装配面上是两件事。 */
@@ -108,6 +114,7 @@ function degradedTtsEnginesReason(e: unknown): string {
 export interface TtsParts {
   service: TtsService
   engines: TtsEngineRegistry
+  drama?: { getStudio: SpeechStudioGetter; casts: BookCastRegistry; scripts: DramaScriptCache }
 }
 export interface ImportOutcome {
   sourceId: string | null; name: string; ok: boolean
@@ -227,6 +234,7 @@ export class ReadingService {
   /** 听书面部件（合成服务 + 引擎注册表）：`from()` 直装缝可缺席（缺席 = 全部听书动词 503）；`create()` 恒给。
    *  缺席 ≠ 降级，两条半径各有各的闸（见 `from` 的 `tts` 参数）。 */
   private readonly tts: TtsParts | null
+  private readonly drama: DramaOrchestrator | undefined
   /** 聚合搜索的编排缝（参与集 / 收窄 / 批循环）；`searchOne` 仍归门面，runner 只调用。 */
   private readonly searchRunner: SearchRunner
 
@@ -244,6 +252,14 @@ export class ReadingService {
     this.localBooks = parts.localBooks
     this.webview = parts.webview
     this.tts = parts.tts
+    const drama = this.tts?.drama
+    if (drama !== undefined) {
+      this.drama = new DramaOrchestrator(drama.getStudio, drama.casts, drama.scripts, async request => {
+        const chapter = await this.readChapter(request.sourceId, request.bookKey, request.chapterIndex)
+        const bookTitle = this.shelf.get(request.bookKey)?.title
+        return { ...chapter, ...(bookTitle ? { bookTitle } : {}) }
+      })
+    }
     this.searchRunner = new SearchRunner({
       sources: () => this.registry.list(),
       searchOne: (s, keyword, signal) => this.searchOne(s, keyword, signal),
@@ -256,6 +272,7 @@ export class ReadingService {
 
   /** 关掉出站 dispatcher（代理连接池）；卸载时组合根调用，之后再抓取会按当前 proxyUrl 重建。 */
   dispose(): void {
+    this.drama?.dispose()
     this.fetcher.dispose?.()
     this.fetcher.sourceSession?.flush?.()
     void this.webview.dispose()
@@ -284,14 +301,21 @@ export class ReadingService {
       log.error('朗读引擎注册表加载失败（只降订阅那一格：订阅动词 503 带原因，内置 / 直出 / 缓存照常）：', e)
       engines = TtsEngineRegistry.degraded(opts.dir, degradedTtsEnginesReason(e))
     }
+    const getStudio = opts.tts?.speechStudio ?? absentStudio
     const tts: TtsParts = {
       engines,
+      drama: {
+        getStudio,
+        casts: new BookCastRegistry(path.join(opts.dir, 'drama', 'casts')),
+        scripts: new DramaScriptCache(path.join(opts.dir, 'drama', 'scripts')),
+      },
       service: new TtsService({
         cache: new TtsAudioCache(path.join(opts.dir, 'cache', 'tts'), () => live.ttsCacheMaxBytes),
         engines,
         fetcher,
         jsTimeoutMs: () => live.jsTimeoutMs,
         speechSynthesis: opts.tts?.speechSynthesis ?? (() => undefined),
+        speechStudio: getStudio,
       }),
     }
     const service = await ReadingService.from({
@@ -658,12 +682,17 @@ export class ReadingService {
 
   /** 删书：副本连删与「先副本、后架位」的顺序归本地书生命周期，门面只委托——三条删入口共用同一条顺序。 */
   async removeBook(bookKey: string): Promise<RemoveReceipt> {
-    return this.localBooks.removeBook(bookKey)
+    const receipt = await this.localBooks.removeBook(bookKey)
+    await this.drama?.forget(bookKey)
+    return receipt
   }
 
   /** 批量删书：与单删同一条顺序（副本先删、失败则整批架位保留可重试），未知键静默跳过、返回实际删除数。 */
   async removeBooks(bookKeys: readonly string[]): Promise<BatchRemoved> {
-    return this.localBooks.removeBooks(bookKeys)
+    const receipt = await this.localBooks.removeBooks(bookKeys)
+    const drama = this.drama
+    if (drama !== undefined) await Promise.all([...new Set(bookKeys)].map(key => drama.forget(key)))
+    return receipt
   }
 
   // ── 任务动词 ──
@@ -708,7 +737,9 @@ export class ReadingService {
 
   /** 删本地书：文件 + 书架条目一并删（任一命中即 removed；与单删同一条「先副本、后架位」顺序） */
   async removeLocalBook(id: string): Promise<RemoveReceipt> {
-    return this.localBooks.removeLocalBook(id)
+    const receipt = await this.localBooks.removeLocalBook(id)
+    if (isLocalBookKey(id)) await this.drama?.forget(id)
+    return receipt
   }
 
   // ── 听书 ─────────────────────────────────────────────────────────────
@@ -717,6 +748,19 @@ export class ReadingService {
    *  行形状是 `TtsSourceInfo`——插件自有源不投展示名（标签归客户端文案单点）。 */
   ttsSourcesView(): TtsSourcesView {
     return this.requireTts().service.sourcesView()
+  }
+
+  ttsSourcesWithStudio(): Promise<TtsSourcesView> { return this.requireTts().service.sourcesViewWithStudio() }
+  ttsStudioRoles() { return this.requireTts().service.studioRoles() }
+  ttsStudioPreview(request: StudioPreviewRequest, signal: AbortSignal): Promise<Buffer> {
+    return this.requireTts().service.previewStudioRole(request, signal)
+  }
+  ttsDramaSynthesize(request: DramaSynthesizeRequest, signal: AbortSignal): Promise<SynthesisReceipt> {
+    return this.requireTts().service.synthesizeDrama(request, signal)
+  }
+  ttsDrama(): DramaOrchestrator {
+    if (this.drama === undefined) throw new TtsNotMountedError()
+    return this.drama
   }
 
   /** 段合成：缓存命中即回执；未命中按引擎分流，单段失败只抛给调用方（不吞、不给空音频）。
@@ -1032,6 +1076,7 @@ export class ReadingService {
     await Promise.all([
       this.shelf.flush(),
       this.registry.flush(),
+      this.drama?.flush(),
       ...(this.tts === null ? [] : [this.tts.engines.flush()]),
     ])
   }

@@ -24,7 +24,7 @@ dsh plugin --profile <profile> add link:C:/path/to/dsh-novel
 pnpm build        # 必须在源码目录手动跑一次，缺这步宿主起不来
 ```
 
-`link:` 只建目录链接、绝不触碰对端目录，pnpm 不会在对端执行 `prepare`（本包也没有 `prepare`：git 直装不会自动构建，源码安装一律先手动 build），反复重跑也不会生成 `lib/`。缺失时的报错是 `dsh: plugin tree failed to load` + `ERR_MODULE_NOT_FOUND`，指向 `lib/index.js`。
+`link:` 建立目录链接，源码安装需先构建 `lib/`。入口产物缺失时，宿主报 `dsh: plugin tree failed to load` 与 `ERR_MODULE_NOT_FOUND`。
 
 ## 门（自动）
 

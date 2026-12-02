@@ -1,6 +1,6 @@
 import { BROWSER_TTS_ENGINE_ID, TTS_DEFAULTS, TTS_RATE, TTS_VOLUME } from '../../shared/wire.js'
 import type {
-  ChapterEntry, ListenState, ShelfEntry, SynthesisReceipt, SynthesisRequest,
+  BookCastView, ChapterEntry, DramaChapterRequest, DramaCue, DramaStrategy, ListenMode, ListenState, ShelfEntry, SynthesisReceipt, SynthesisRequest,
 } from '../../shared/wire.js'
 import type { ReaderRevealTarget } from '../reader/reader-session.js'
 import { createStore } from '../app/store.js'
@@ -11,6 +11,9 @@ import type {
 import { estimateParagraphIndex, paragraphRatio } from '../reader/progress.js'
 import { readingProbeNow } from '../reader/reading-probe.js'
 import type { TtsDefaults } from './tts-defaults.js'
+import { DramaTrack } from './drama-track.js'
+import type { DramaPlaybackPlatform } from './drama-track.js'
+import type { DramaStatus } from './drama-channel.js'
 
 export type { TtsDefaults } from './tts-defaults.js'
 
@@ -105,7 +108,13 @@ export interface TtsPlayerState {
   timerEndAt: number | null
   /** 定时的档位：`timerEndAt` 只答「什么时候到」；界面重挂载要摆回原档位（会话跨面板卸载存活，`ADR-0072`）。 */
   timerChoice: number | 'chapter' | null
-  mode: 'bytes' | 'direct'
+  mode: BranchMode
+  listenMode: ListenMode
+  dramaStrategy: DramaStrategy
+  dramaStatus: DramaStatus
+  dramaCast: BookCastView | null
+  archivePlayback: boolean
+  activeSpeaker: Pick<DramaCue, 'speakerKey' | 'roleName' | 'roleColor' | 'speechInstruction'> & { cueText: string } | null
   /** 这段出声在准备中（合成在途 / 等平台开口）：与 `playing` 分开，让「按下去是暂停」在加载窗口也成立。
    *  字节型到「已交给介质」为止，直出型到平台真开口为止——差别住各自分支。 */
   loading: boolean
@@ -122,8 +131,8 @@ export interface TtsPlayerState {
 export interface TtsProgressState { position: number; duration: number }
 
 /** 引擎标识 → 出声模式：直出型只有浏览器本地语音一条，其余都归字节型。 */
-function modeOf(engineId: string): 'bytes' | 'direct' {
-  return engineId === BROWSER_TTS_ENGINE_ID ? 'direct' : 'bytes'
+function modeOf(engineId: string, listenMode: ListenMode = 'single'): BranchMode {
+  return listenMode === 'drama' ? 'drama' : engineId === BROWSER_TTS_ENGINE_ID ? 'direct' : 'bytes'
 }
 
 function initialState(capabilities: BranchCapabilities): TtsPlayerState {
@@ -144,6 +153,12 @@ function initialState(capabilities: BranchCapabilities): TtsPlayerState {
     timerEndAt: null,
     timerChoice: null,
     mode: modeOf(TTS_DEFAULTS.engineId),
+    listenMode: 'single',
+    dramaStrategy: 'auto',
+    dramaStatus: 'idle',
+    dramaCast: null,
+    archivePlayback: false,
+    activeSpeaker: null,
     loading: false,
     halt: null,
     consecutiveFailures: 0,
@@ -173,6 +188,8 @@ export interface StartListeningInput {
   voice?: string | null
   rate?: number
   volume?: number
+  listenMode?: ListenMode
+  dramaStrategy?: DramaStrategy
 }
 
 /** 「从阅读位置起播」的输入：位置来源链归会话，调用方只交书身份与可选兜底。 */
@@ -207,6 +224,8 @@ export interface ListenPlatform {
   /** opts.signal = 这一发合成所属的取消位：跳段只落当前段那一只（同章预取照跑），
    *  停止 / 换书 / 换参数落整趟。 */
   synthesize(req: SynthesisRequest, opts?: { signal?: AbortSignal }): Promise<SynthesisReceipt>
+  drama?: DramaPlaybackPlatform
+  beforePlayback?(): void
   /** 两条出声分支（策略面）：会话只问分支怎么起这一段 / 能提供什么 / 谁该闭嘴。 */
   branches: ListenBranches
   now(): number
@@ -259,6 +278,8 @@ interface PlayerRun {
   /** 已因「回执在、字节读不出」重合成过一次的段号（每段一次） */
   retried: Set<number>
   nextChapter: NextChapterPrefetch | null
+  drama: DramaTrack | null
+  nextDrama: { track: DramaTrack; units: Promise<string[] | null> } | null
   /** 章节载入代际：迟到的正文只服务它出发时的那一趟 */
   loadSeq: number
   /** 播放代际：pause/参数变更/跳段都会抬它，迟到的合成结果据此丢弃 */
@@ -365,7 +386,9 @@ export class ListenSession {
           : null)
     const rate = p.rate ?? stored?.rate ?? defaults.rate
     const volume = p.volume ?? stored?.volume ?? defaults.volume
-    const mode = modeOf(engineId)
+    const listenMode = this.platform.drama !== undefined && (p.listenMode ?? stored?.mode) === 'drama' ? 'drama' : 'single'
+    const dramaStrategy = (p.dramaStrategy ?? stored?.dramaStrategy) === 'heuristic' ? 'heuristic' : 'auto'
+    const mode = modeOf(engineId, listenMode)
     const branch = this.branchOf(mode)
     // 源级闸门（直出型等语音表，字节型同步可过）：等不到才报「设备没有语音」；在停旧会话之前。
     const gate = branch.ready()
@@ -377,6 +400,7 @@ export class ListenSession {
     }
     // 数据到手才停旧会话：stop 会 flush 旧书位置并抬 `runSeq`，此后没有可被打断的 await。
     if (this.state.get().active) this.stopListening()
+    this.platform.beforePlayback?.()
     this.paramsRestart.cancel()
 
     const run: PlayerRun = {
@@ -391,6 +415,8 @@ export class ListenSession {
       prefetched: new Set(),
       prefetchFailedAt: new Map(),
       nextChapter: null,
+      drama: null,
+      nextDrama: null,
       loadSeq: 0,
       playSeq: 0,
       timer: null,
@@ -417,6 +443,12 @@ export class ListenSession {
       timerEndAt: null,
       timerChoice: null,
       mode,
+      listenMode,
+      dramaStrategy,
+      dramaStatus: 'idle',
+      dramaCast: null,
+      archivePlayback: false,
+      activeSpeaker: null,
       loading: units.length > 0,
       halt: null,
       consecutiveFailures: 0,
@@ -441,6 +473,7 @@ export class ListenSession {
       run.playSeq += 1
       this.clearRunTimer(run)
       this.cancelInFlight(run)
+      this.discardDrama(run)
     }
     this.current = null
     this.chapterLoading = false
@@ -491,6 +524,11 @@ export class ListenSession {
       // 暂停住分支：字节型停元素保留现场，直出型撤平台队列（本层播放单位是整段，半句续播与段号对不上）。
       // 收口到**两条**分支：切引擎窗口里旧介质可能还在响。
       this.platform.branches.pauseAll()
+      if (st.mode === 'drama') {
+        this.cancelCurrentSegment(run)
+        run.drama?.suspend()
+        this.discardNextDrama(run)
+      }
     }
     // 立刻让「暂停」可见（`loading` 一并落下）；章正文在途时 `resume` 由 `chapterLoading` 挡住。
     this.state.set({ playing: false, loading: false })
@@ -505,7 +543,12 @@ export class ListenSession {
     const run = this.current
     if (!st.active || run === null || st.playing || st.loading || this.chapterLoading) return
     this.ensurePagehide()
+    this.platform.beforePlayback?.()
     const branch = this.branchOf(st.mode)
+    if (st.mode === 'drama') {
+      this.resumeDrama(run)
+      return
+    }
     if (branch.capabilities.receiptResume) {
       const cached = run.receipts.get(st.paragraphIndex)
       const entry = cached !== undefined && cached.paramsKey === this.paramsKeyOf(st) ? cached : null
@@ -566,7 +609,19 @@ export class ListenSession {
     // 跳走之后没人再听的那一发要停在上游（`ADR-0082`）：只掐当前段那一发，同章预取仍归整趟 run。
     this.cancelCurrentSegment(run)
     run.playSeq += 1
-    this.state.set({ paragraphIndex: target, paragraphText: run.units[target] ?? '' })
+    if (st.mode === 'drama') {
+      this.branchOf(st.mode).yieldForLoad()
+      this.branchOf(st.mode).dropPreload()
+      if (run.drama?.channel.paragraphToCueIndex.has(target)) {
+        run.drama.cancelSynthesis()
+        run.drama.cursor = null
+        run.drama.waiting = null
+      } else {
+        run.drama?.suspend()
+        run.drama = null
+      }
+    }
+    this.state.set({ paragraphIndex: target, paragraphText: run.units[target] ?? '', activeSpeaker: null })
     this.schedulePositionSave()
     void this.playCurrent(run)
   }
@@ -603,12 +658,14 @@ export class ListenSession {
     // 换章决定落下，在途合成（本章预取）当场掐掉；目标正好是已在预取的下一章时先保住它，等正文对上再交接。
     const keepNext = run.nextChapter !== null && run.nextChapter.chapterIndex === target
     this.cancelInFlight(run, { keepNextChapter: keepNext })
+    const nextDrama = paragraph === 'first' && run.nextDrama?.track.chapterIndex === target ? run.nextDrama : null
+    this.discardDrama(run, nextDrama !== null)
     // 旧声音让不让位归分支：直出型当场撤队，字节型载入期间继续放（用户不会在等待里听见静音）。
     this.branchOf(this.state.get().mode).yieldForLoad()
     this.chapterLoading = true
     this.state.set({ loading: true, playing: false })
     try {
-      const units = await this.platform.fetchUnits(run.sourceId, run.bookKey, target)
+      const units = (await nextDrama?.units) ?? await this.platform.fetchUnits(run.sourceId, run.bookKey, target)
       if (this.current !== run || loadToken !== run.loadSeq) return 'superseded'
       const candidate = run.nextChapter
       run.nextChapter = null
@@ -620,6 +677,11 @@ export class ListenSession {
         && candidate.units !== null
         && sameUnits(candidate.units, units)
       const index = paragraph === 'last' && units.length > 0 ? units.length - 1 : 0
+      const handedOverDrama = nextDrama !== null && run.nextDrama === nextDrama && this.state.get().mode === 'drama'
+      if (handedOverDrama) {
+        run.drama = nextDrama.track
+        run.nextDrama = null
+      }
       if (canHandover) {
         candidate.handedOver = true
         run.abort = candidate.abort
@@ -642,7 +704,7 @@ export class ListenSession {
         run.retried.clear()
         run.prefetched.clear()
         run.prefetchFailedAt.clear()
-        this.branchOf(this.state.get().mode).dropPreload()
+        if (!handedOverDrama) this.branchOf(this.state.get().mode).dropPreload()
       }
       // 逐段失败留痕随章归零，连败计数不动：死引擎必须跨章累计到阈值才暂停，否则会空走到书末。
       this.chapterLoading = false
@@ -652,6 +714,9 @@ export class ListenSession {
         paragraphIndex: index,
         paragraphText: units[index] ?? '',
         loading: false,
+        activeSpeaker: null,
+        archivePlayback: false,
+        dramaStatus: run.drama?.channel.status ?? 'idle',
       })
       this.schedulePositionSave()
       // 载入期间用户按了暂停 / 跳段（playSeq 被抬过）就不再自动起播——新章停在段首等 resume。
@@ -666,6 +731,7 @@ export class ListenSession {
       // 在途那一发已被更新的导航作废就别翻掉新章的 loading，也别把陈旧失败当成「自动推进到头」。
       if (this.current !== run || loadToken !== run.loadSeq) return 'superseded'
       this.cancelNextChapter(run)
+      this.discardDrama(run)
       // 旧音频必须当场闭嘴：`playSeq` 已抬，旧槽事件全部作废；直出型已在入口让位过。
       this.branchOf(this.state.get().mode).pause()
       this.chapterLoading = false
@@ -674,6 +740,164 @@ export class ListenSession {
       if (cause === 'manual') throw new TtsPlayerError('TTS_CHAPTER_LOAD')
       return 'failed'
     }
+  }
+
+  private newDramaTrack(run: PlayerRun, chapterIndex: number, fromParagraph: number, archive: boolean): DramaTrack | null {
+    const platform = this.platform.drama
+    if (platform === undefined) return null
+    const track = new DramaTrack({
+      bookKey: run.bookKey, sourceId: run.sourceId, chapterIndex, fromParagraph, archive,
+      strategy: this.state.get().dramaStrategy,
+    }, platform, () => { this.dramaChanged(run, track) })
+    return track
+  }
+
+  private discardNextDrama(run: PlayerRun): void {
+    run.nextDrama?.track.suspend()
+    run.nextDrama = null
+  }
+
+  private discardDrama(run: PlayerRun, keepNext = false): void {
+    run.drama?.suspend()
+    run.drama = null
+    if (!keepNext) this.discardNextDrama(run)
+  }
+
+  private dramaChanged(run: PlayerRun, track: DramaTrack): void {
+    const st = this.state.get()
+    if (this.current !== run || st.mode !== 'drama') return
+    if (run.drama === track) {
+      const { status, cast } = track.channel
+      if (st.dramaStatus !== status) this.state.set({ dramaStatus: status })
+      if (cast !== null && (st.dramaCast === null || cast.revision > st.dramaCast.revision)) {
+        this.state.set({ dramaCast: cast })
+      }
+    } else if (run.nextDrama?.track !== track) return
+    if ((st.playing || st.loading) && !this.chapterLoading && run.drama?.started) this.prefetchDrama(run)
+  }
+
+  private prefetchDrama(run: PlayerRun): void {
+    const track = run.drama
+    const cursor = track?.cursor
+    if (track === null || cursor === null || cursor === undefined) return
+    const st = this.state.get()
+    if (st.paragraphIndex >= st.paragraphCount - 5 && run.nextDrama === null && run.timer?.kind !== 'chapter') {
+      const target = st.chapterIndex + 1
+      if (target < run.chapters.length) {
+        const prepared = this.newDramaTrack(run, target, 0, false)
+        if (prepared !== null) {
+          run.nextDrama = {
+            track: prepared,
+            units: this.platform.fetchUnits(run.sourceId, run.bookKey, target).catch(() => null),
+          }
+          prepared.channel.begin()
+        }
+      }
+    }
+    const next = run.nextDrama?.track
+    const slots = 2 - track.pending - (next?.pending ?? 0)
+    track.prefetch(cursor + 1, cursor + 4, slots)
+    if (next !== undefined) next.prefetch(0, 2, 2 - track.pending - next.pending)
+    const nextKey = track.peek(cursor + 1)?.key ?? next?.peek(0)?.key
+    if (nextKey !== undefined) this.branchOf('drama').preload(nextKey)
+  }
+
+  private dramaHandlers(run: PlayerRun, track: DramaTrack, cue: DramaCue, token: number): OutputHandlers {
+    const alive = (): boolean => this.current === run && run.playSeq === token && run.drama === track
+    const advance = (): void => { void this.playDrama(run, cue.index + 1) }
+    return {
+      ...this.segmentHandlers(run, token),
+      done: () => { if (alive()) advance() },
+      fail: () => {
+        if (!alive()) return
+        if (track.retry(cue.index)) {
+          this.branchOf('drama').invalidate()
+          void this.playDrama(run, cue.index)
+        } else this.segmentFailed(run, advance)
+      },
+    }
+  }
+
+  private async playDrama(run: PlayerRun, nextIndex?: number): Promise<void> {
+    const st = this.state.get()
+    if (run.units[st.paragraphIndex] === undefined) { this.state.set({ loading: false, playing: false }); return }
+    const track = run.drama ?? this.newDramaTrack(run, st.chapterIndex, st.paragraphIndex, st.archivePlayback)
+    if (track === null) return
+    run.drama = track
+    if (nextIndex !== undefined && nextIndex !== track.cursor) track.waiting = nextIndex
+    const token = ++run.playSeq
+    const { signal } = run.segAbort
+    const alive = (): boolean => this.current === run && run.playSeq === token && !signal.aborted
+    this.state.set({ loading: true })
+    run.synthToken = token
+    track.channel.begin()
+    this.dramaChanged(run, track)
+    try {
+      const index = nextIndex ?? track.cursor
+      const cue = await track.channel.waitFor(() => {
+        const at = index ?? track.channel.paragraphToCueIndex.get(st.paragraphIndex)
+        return at === undefined ? undefined : track.channel.cues[at]
+      }, signal)
+      if (!alive()) return
+      if (cue === null) {
+        if (nextIndex === undefined) { this.pauseListening(); this.state.set({ dramaStatus: 'error' }) }
+        else await this.finishChapter(run)
+        return
+      }
+      track.cursor = cue.index
+      track.waiting = null
+      const { paragraphIndex, roleName, roleColor, speakerKey, text, speechInstruction } = cue
+      const paragraphChanged = this.state.get().paragraphIndex !== paragraphIndex
+      this.state.set({
+        paragraphIndex, paragraphText: run.units[paragraphIndex] ?? '',
+        activeSpeaker: { roleName, roleColor, speakerKey, cueText: text, ...(speechInstruction === undefined ? {} : { speechInstruction }) },
+      })
+      if (paragraphChanged) this.schedulePositionSave()
+      this.progress.set({ position: 0, duration: 0 })
+      const branch = this.branchOf('drama')
+      const result = await branch.start({ index: cue.index, text, signal, pauseAfterMs: cue.pauseAfterMs },
+        this.dramaHandlers(run, track, cue, token), {
+          receipt: async () => {
+            const receipt = track.receipt(cue)
+            this.prefetchDrama(run)
+            const value = await raceAbort(receipt, signal)
+            return alive() ? value : null
+          },
+          voice: () => {
+            const current = this.state.get()
+            return { voice: null, rate: current.rate, volume: current.volume }
+          },
+        })
+      if (!alive()) return
+      if (result === 'failed') this.segmentFailed(run, () => { void this.playDrama(run, cue.index + 1) })
+      else if (result === 'started') this.prefetchDrama(run)
+    } catch {
+      if (!alive()) return
+      this.pauseListening()
+      this.state.set({ dramaStatus: 'error' })
+    } finally {
+      if (run.synthToken === token) run.synthToken = null
+    }
+  }
+
+  private resumeDrama(run: PlayerRun): void {
+    const track = run.drama
+    if (track?.waiting != null) { void this.playDrama(run, track.waiting); return }
+    const index = track?.cursor
+    if (track !== null && index != null) {
+      const cue = track.channel.cues[index]
+      const receipt = track.peek(index)
+      const { rate, volume } = this.state.get()
+      if (cue !== undefined && receipt !== undefined && this.branchOf('drama').resume(
+        { ...receipt, playbackRate: rate, volume, pauseAfterMs: cue.pauseAfterMs },
+        this.dramaHandlers(run, track, cue, run.playSeq),
+      )) {
+        track.channel.begin()
+        this.prefetchDrama(run)
+        return
+      }
+    }
+    void this.playDrama(run)
   }
 
   /** 段播完（出声层的 ended / onend）→ 下一段；章尾按定时与下一章是否可载收口。 */
@@ -716,6 +940,7 @@ export class ListenSession {
   // ── 播放一段（准备与出声都经分支：合成 → 缓存键 / utterance 直出）──────────────
 
   private async playCurrent(run: PlayerRun): Promise<void> {
+    if (this.state.get().mode === 'drama') return this.playDrama(run)
     // 这一发本身就是「按当前参数起播」：取消排队的同义重取，免得它两拍后打断新段。
     this.paramsRestart.cancel()
     const token = ++run.playSeq
@@ -826,7 +1051,7 @@ export class ListenSession {
   }
 
   /** 单段失败：连败计数，未到线跳过继续，到线暂停并公布停因（`halt`）——阈值判据只此一处。 */
-  private segmentFailed(run: PlayerRun): void {
+  private segmentFailed(run: PlayerRun, advance: () => void = () => { this.advance(run) }): void {
     const st = this.state.get()
     const consecutive = st.consecutiveFailures + 1
     const stopped = consecutive >= TTS_MAX_CONSECUTIVE_FAILURES
@@ -844,7 +1069,7 @@ export class ListenSession {
       this.pauseListening()
       return
     }
-    this.advance(run)
+    advance()
   }
 
   // ── 预取（fire-and-forget 暖缓存）───────────────────────────────────────────
@@ -1077,7 +1302,14 @@ export class ListenSession {
   // ── 播放参数（按书记忆：随下一笔位置落盘写回 listen）──────────────────────────
 
   setListenRate(rate: number): void {
-    this.state.set({ rate: clampNumber(rate, TTS_RATE.min, TTS_RATE.max, this.state.get().rate) })
+    const current = this.state.get()
+    const next = clampNumber(rate, TTS_RATE.min, TTS_RATE.max, current.rate)
+    this.state.set({ rate: next })
+    if (current.mode === 'drama') {
+      this.branchOf('drama').setPlaybackRate?.(next)
+      this.schedulePositionSave()
+      return
+    }
     // 滑杆是逐档 change：状态即时、回执即时清，重取当前段等手停下来（见 PARAMS_RESTART_DEBOUNCE_MS）。
     this.synthesisParamsChanged(true)
   }
@@ -1093,6 +1325,7 @@ export class ListenSession {
 
   setListenVoice(voice: string | null): void {
     this.state.set({ voice })
+    if (this.state.get().mode === 'drama') { this.schedulePositionSave(); return }
     this.synthesisParamsChanged()
   }
 
@@ -1103,7 +1336,7 @@ export class ListenSession {
    */
   async setListenEngine(engineId: string): Promise<void> {
     const st = this.state.get()
-    const mode = modeOf(engineId)
+    const mode = modeOf(engineId, st.listenMode)
     const branch = this.branchOf(mode)
     if (engineId !== st.engineId) {
       const gate = branch.ready()
@@ -1119,7 +1352,77 @@ export class ListenSession {
       voiceTable: branch.capabilities.voiceTable,
       ...(latest.engineId === engineId ? {} : { voice: null }),
     })
-    this.synthesisParamsChanged()
+    if (mode === 'drama') this.schedulePositionSave()
+    else this.synthesisParamsChanged()
+  }
+
+  async setListenMode(mode: ListenMode, archive = false): Promise<void> {
+    const st = this.state.get()
+    if ((mode === st.listenMode && archive === st.archivePlayback) || (mode === 'drama' && this.platform.drama === undefined)) return
+    const run = this.current
+    const branch = this.branchOf(modeOf(st.engineId, mode))
+    const gate = branch.ready()
+    if (gate !== true && !(await gate)) throw new TtsPlayerError('TTS_NO_VOICES')
+    if (this.current !== run) return
+    this.replaceDrama({ listenMode: mode, archivePlayback: archive }, archive)
+  }
+
+  setDramaStrategy(strategy: DramaStrategy): void {
+    const st = this.state.get()
+    if (st.dramaStrategy === strategy) return
+    if (st.listenMode === 'drama' && !st.archivePlayback) this.replaceDrama({ dramaStrategy: strategy })
+    else {
+      this.state.set({ dramaStrategy: strategy })
+      this.schedulePositionSave()
+    }
+  }
+
+  restartDramaChapter(request: DramaChapterRequest): void {
+    const state = this.state.get()
+    if (state.listenMode !== 'drama' || state.bookKey !== request.bookKey || state.sourceId !== request.sourceId
+      || state.chapterIndex !== request.chapterIndex || state.dramaStrategy !== request.strategy) return
+    this.replaceDrama({ archivePlayback: false }, true)
+  }
+
+  private replaceDrama(patch: Partial<Pick<TtsPlayerState, 'listenMode' | 'archivePlayback' | 'dramaStrategy'>>, force = false): void {
+    const st = this.state.get()
+    const run = this.current
+    const play = run !== null && !this.chapterLoading && (force || st.playing || st.loading || this.shouldRestart(run))
+    if (run !== null) {
+      run.playSeq += 1
+      this.cancelInFlight(run)
+      this.discardDrama(run)
+      this.platform.branches.pauseAll()
+      this.branchOf(st.mode).dropPreload()
+    }
+    const mode = modeOf(st.engineId, patch.listenMode ?? st.listenMode)
+    const { segmentProgress, voiceTable } = this.capabilitiesOf(mode)
+    this.state.set({
+      ...patch, mode, segmentProgress, voiceTable, activeSpeaker: null, dramaStatus: 'idle',
+      playing: false, loading: this.chapterLoading,
+    })
+    this.schedulePositionSave()
+    if (run !== null && play) {
+      this.platform.beforePlayback?.()
+      void this.playCurrent(run)
+    }
+  }
+
+  refreshDramaCast(view: BookCastView, speakerKey: string, changedVoice: boolean): void {
+    const st = this.state.get()
+    const run = this.current
+    if (run === null || run.bookKey !== view.bookKey) return
+    this.state.set({ dramaCast: view })
+    const member = view.members.find(member => member.speakerKey === speakerKey)
+    if (!changedVoice || member === undefined) return
+    run.nextDrama?.track.rebind(member)
+    const changed = run.drama?.rebind(member) === true
+    this.branchOf(st.mode).dropPreload()
+    if (changed && (st.playing || st.loading)) {
+      this.cancelCurrentSegment(run)
+      this.branchOf(st.mode).yieldForLoad()
+      void this.playDrama(run)
+    } else if (st.playing) this.prefetchDrama(run)
   }
 
   /** 引擎/音色/语速变了：旧回执与预载作废；正在放就按新参数重取当前段（`deferred` 走防抖，别逐档打断）。 */
@@ -1247,7 +1550,7 @@ export class ListenSession {
       title: p.title,
       resume: 'position',
       ...(activeSame
-        ? { engineId: st.engineId, voice: st.voice, rate: st.rate, volume: st.volume }
+        ? { engineId: st.engineId, voice: st.voice, rate: st.rate, volume: st.volume, listenMode: st.listenMode, dramaStrategy: st.dramaStrategy }
         : {}),
       ...(target !== null
         ? { chapterIndex: target.chapterIndex, paragraphIndex: target.paragraphIndex }
@@ -1328,6 +1631,8 @@ export class ListenSession {
       voice: st.voice,
       rate: st.rate,
       volume: st.volume,
+      ...(st.listenMode === 'drama' ? { mode: st.listenMode } : {}),
+      ...(st.dramaStrategy === 'heuristic' ? { dramaStrategy: st.dramaStrategy } : {}),
     }).catch(() => undefined)
     // 阅读器子树在场 → progress 归阅读会话（按真实视口 / 精确段写）；播放层再写只会与它抢字段（ADR-0093）。
     let readerOwns = false
@@ -1358,6 +1663,7 @@ export class ListenSession {
       run.playSeq += 1
       this.clearRunTimer(run)
       this.cancelInFlight(run)
+      this.discardDrama(run)
     }
     this.current = null
     this.chapterLoading = false

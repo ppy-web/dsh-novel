@@ -34,7 +34,7 @@ export const CORDIS_SYNTHESIS_TIMEOUT_MS = 15_000
 /** 一次服务合成的守卫：调用方的取消位与本支死线**汇成一只信号**递给服务。只拒本地 Promise 等于「我们不等了」，
  *  而服务照样把整段念完并计费。拒绝理由：调用方取消 → 交回它的 `reason`；死线到点 → `TTS_UPSTREAM` 带毫秒数；
  *  服务自己的拒绝 → 是 Error 就借原话。 */
-async function guardSynthesis<T>(caller: AbortSignal | undefined, run: (signal: AbortSignal) => Promise<T>): Promise<T> {
+export async function guardSynthesis<T>(caller: AbortSignal | undefined, run: (signal: AbortSignal) => Promise<T>): Promise<T> {
   // 已取消的调用一个字节都不发：合成有副作用（上游计费），取消了还发等于说谎
   if (caller !== undefined && caller.aborted) throw abortReasonOf(caller)
   const ctrl = new AbortController()

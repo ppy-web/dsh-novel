@@ -5,7 +5,7 @@ import { useStore } from '../app/store.js'
 import { lineOf, listenFaceOf, rateLabel, segmentLabel, timerChoiceLabel } from './listen-readout.js'
 import { useTimerReadout } from './use-timer-readout.js'
 import {
-  pauseListening, playFromReadingPosition, resumeListening, setListenRate, setListenTimer,
+  pauseListening, playFromReadingPosition, resumeListening, setListenMode, setListenRate, setListenTimer,
   skipChapter, skipParagraph, stopListening, ttsPlayer,
 } from './player.js'
 import {
@@ -14,6 +14,7 @@ import {
 import { ttsErrorMessage } from './tts-error.js'
 import { TtsSeekRow } from './TtsSeekRow.js'
 import { useTtsSources } from './use-tts-sources.js'
+import { DramaPlaybackNotice } from './DramaSpeaker.js'
 
 /**
  * 阅读器内嵌听书条：本书是正在听的会话时才由 ReaderView 挂载。条底跟纸走；设置面板复用共享件
@@ -65,11 +66,12 @@ export function TtsBar({ darkController, apiGet, pushError, onLocate, rootRef, o
     <div
       ref={rootRef}
       data-empty-chapter={!face.hasSegments ? 'true' : undefined}
+      data-listen-mode={st.listenMode}
       className={darkController ? 'novel-dark novel-tts-bar' : 'novel-tts-bar'}
     >
       {panelOpen && (
         <TtsSettingsPanel label={t('tts.settings')} onClose={() => { setPanelOpen(false) }}>
-          <TtsSettingsRows sources={sources} surface="bar" />
+          <TtsSettingsRows sources={sources?.sources ?? null} studio={sources?.hostStudio} surface="bar" />
           <div className="novel-tts-group">
             <div className="novel-tts-actions">
               <button type="button" className="novel-chip" onClick={() => { run(playFromReadingPosition()) }}>
@@ -100,10 +102,17 @@ export function TtsBar({ darkController, apiGet, pushError, onLocate, rootRef, o
         </button>
       </div>
       <div className="novel-tts-now">
-        <span className="novel-tts-seg">
-          {segmentLabel(st, t)}
+        <span className="novel-drama-bar-meta">
+          <span className="novel-tts-seg">{segmentLabel(st, t)}</span>
+          <button type="button" className="novel-drama-shortcut" title={t('tts.drama.mode')} aria-pressed={st.listenMode === 'drama'}
+            onClick={() => {
+              if (st.listenMode === 'drama' || sources?.hostStudio?.state === 'ready') {
+                run(setListenMode(st.listenMode === 'drama' ? 'single' : 'drama'))
+              } else setPanelOpen(true)
+            }}>{t(st.listenMode === 'drama' ? 'tts.drama.drama' : 'tts.drama.single')}</button>
         </span>
-        <span className="novel-tts-preview">{lineOf(st)}</span>
+        <DramaPlaybackNotice state={st} />
+        <span className="novel-tts-preview">{st.activeSpeaker?.cueText ?? lineOf(st)}</span>
       </div>
       <div className="novel-tts-chips">
         <button className="novel-rdr-ctl" aria-label={t('tts.locate')} title={t('tts.locate')}

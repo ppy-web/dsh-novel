@@ -10,7 +10,7 @@
 import type { SynthesisReceipt } from '../../shared/wire.js'
 
 /** 出声的两条分支（引擎分流的两种出声形态）。 */
-export type BranchMode = 'bytes' | 'direct'
+export type BranchMode = 'bytes' | 'direct' | 'drama'
 
 /** 音色表来源：平台语音表（直出型）或引擎源声明的音色表（字节型）。 */
 export type VoiceTable = 'platform' | 'engine'
@@ -35,6 +35,7 @@ export interface SegmentJob {
   text: string
   /** 这一发的取消位（`ADR-0082`）：作废后分支不再往下走，且不记成段失败。 */
   signal: AbortSignal
+  pauseAfterMs?: number
 }
 
 /** 原地续播的材料（回执续播能力）：同一段字节接着放，不重新合成。 */
@@ -43,6 +44,7 @@ export interface ResumeSegment {
   volume: number
   /** 回执报的补速：续播的是同一段字节，倍率取回执那一格，不取此刻的语速滑杆。 */
   playbackRate: number
+  pauseAfterMs?: number
 }
 
 /** 起一段的结局：真交出去了 / 被取消 / 准备阶段没成（会话据此走失败径或静默收口）。 */
@@ -98,6 +100,7 @@ export interface BytesListenOutput extends ListenOutput<BytesSegment> {
   dropPreload(): void
   holds(key: string): boolean
   invalidate(): void
+  setPlaybackRate?(rate: number): void
 }
 
 export type DirectListenOutput = ListenOutput<DirectSegment>
@@ -127,6 +130,7 @@ export interface PlaybackBranch {
   release(): void
   /** 音量落到活介质。 */
   setVolume(volume: number): void
+  setPlaybackRate?(rate: number): void
   /** 介质读坏时清掉出声现场（字节型：两只槽的键与预载记录作废；无槽分支什么也不做）。 */
   invalidate(): void
   /** 接一段预载（字节型：另一只槽挂上下一段的音频 URL；无预取分支什么也不做）。 */

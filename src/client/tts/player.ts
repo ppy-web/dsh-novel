@@ -1,9 +1,9 @@
 import { chapterContentToText, splitParagraphs } from '../../shared/chapter-text.js'
 import { ROUTES, bodies, paramOps, queries } from '../../shared/wire.js'
 import type {
-  BookNavigation, ChapterContent, ShelfEntry, SynthesisReceipt,
+  BookCastView, BookNavigation, ChapterContent, DramaAdaptationEvent, DramaChapterRequest, DramaStrategy, ListenMode, ShelfEntry, SynthesisReceipt,
 } from '../../shared/wire.js'
-import { apiGet, apiSend } from '../app/api.js'
+import { apiEventStream, apiGet, apiSend } from '../app/api.js'
 import { patchPanelShelfProgress } from '../shelf/panel-shelf.js'
 import { createStore } from '../app/store.js'
 import { debounce } from '../app/util.js'
@@ -161,6 +161,12 @@ function watchPageHide(cb: () => void): () => void {
 }
 
 let branches: ListenPlatform['branches'] | null = null
+let pauseOtherSpeech: (() => void) | undefined
+
+export function installTtsPlaybackFocus(quiet: () => void): () => void {
+  pauseOtherSpeech = quiet
+  return () => { if (pauseOtherSpeech === quiet) pauseOtherSpeech = undefined }
+}
 
 // ── 听书缺省来源链（生产单例）────────────────────────────────────────────────
 
@@ -214,11 +220,24 @@ const prodListenPlatform: ListenPlatform = {
   readerPresent: (bookKey) => readerPresence.get().bookKeys.includes(bookKey),
   synthesize: (req, opts) => apiSend<SynthesisReceipt>(
     ROUTES.ttsSynthesize, bodies.ttsSynthesize(req), opts?.signal),
+  drama: {
+    stream: (request, onEvent, signal) => apiEventStream(
+      ROUTES.ttsDramaAdapt.path,
+      data => { onEvent(JSON.parse(data) as DramaAdaptationEvent) },
+      signal,
+      { target: ROUTES.ttsDramaAdapt, body: bodies.ttsDramaAdapt(request) },
+    ),
+    synthesize: (request, signal) => apiSend<SynthesisReceipt>(ROUTES.ttsDramaSynthesize, bodies.ttsDramaSynthesize(request), signal),
+  },
+  beforePlayback: () => {
+    try { pauseOtherSpeech?.() } catch { /* A retiring optional service cannot hold the playback slot. */ }
+  },
   get branches(): ListenPlatform['branches'] {
     // 会话构造时要读当前分支的能力初值，故首次访问时组装一次并复用（适配器构造不碰全局）。
     branches ??= createListenBranches(
       { bytes: new BytesOutput(audioFace), direct: new DirectOutput(directFace, after) },
       () => awaitDirectVoices(),
+      { after, now: () => Date.now() },
     )
     return branches
   },
@@ -246,6 +265,17 @@ export function stopListening(): void { session.stopListening() }
 export function pauseListening(): void { session.pauseListening() }
 
 export function resumeListening(): void { session.resumeListening() }
+
+export function setListenMode(mode: ListenMode, archive?: boolean): Promise<void> { return session.setListenMode(mode, archive) }
+export function setDramaStrategy(strategy: DramaStrategy): void { session.setDramaStrategy(strategy) }
+export async function recastDramaChapter(request: DramaChapterRequest): Promise<void> {
+  await apiSend<null>(ROUTES.ttsDramaRecast, bodies.ttsDramaRecast(request))
+  session.restartDramaChapter(request)
+}
+
+export function refreshDramaCast(view: BookCastView, speakerKey: string, changedVoice: boolean): void {
+  session.refreshDramaCast(view, speakerKey, changedVoice)
+}
 
 export function skipParagraph(delta: 1 | -1): Promise<void> { return session.skipParagraph(delta) }
 

@@ -1,6 +1,6 @@
 import type { CSSProperties, ReactNode } from 'react'
 import { useEffect, useId, useMemo, useRef } from 'react'
-import type { TtsSourceInfo } from '../../shared/wire.js'
+import type { HostStudioReadout, TtsSourceInfo } from '../../shared/wire.js'
 import { TTS_RATE, TTS_VOLUME } from '../../shared/wire.js'
 import { useCopy } from '../copy/index.js'
 import { useStore } from '../app/store.js'
@@ -18,6 +18,7 @@ import {
   setListenVolume, ttsPlayer, watchDirectVoices,
 } from './player.js'
 import type { DirectVoice } from './player.js'
+import { DramaSettings } from './DramaSettings.js'
 
 /** 听书设置面的共享件（`ADR-0100`）：阅读器内条与全局迷你条共读同一份行清单与浮层契约——
  *  离开阅读器不该把语速 / 定时 / 引擎 / 音色 / 音量 / 起播章一起丢掉。行序归 `docs/ui-spec.md` §3.6。
@@ -129,8 +130,9 @@ type VoiceRow = { id: string; name: string; lang?: string }
 
 /** 六行设置（语速 / 音量 / 音色 / 定时 / 引擎 / 起播章）。音色行按「不可用入口不渲染」与「有这项
  *  能力但当前没有音色」两案分开。引擎清单未到 / 现值不在清单里时仍摆出现值，不静默换源。 */
-export function TtsSettingsRows({ sources, surface }: {
+export function TtsSettingsRows({ sources, studio, surface }: {
   sources: TtsSourceInfo[] | null
+  studio?: HostStudioReadout | undefined
   /** 哪一份设置面在摆这张卡：浮窗尺寸是浮窗自己的现场，只投影给 `float`（`ADR-0080`）。 */
   surface: 'float' | 'bar'
 }): ReactNode {
@@ -177,6 +179,7 @@ export function TtsSettingsRows({ sources, surface }: {
 
   return (
     <>
+      {studio === undefined ? null : <DramaSettings studio={studio} state={st} />}
       <div className="novel-tts-group">
         <div className="novel-tts-row">
           <span className="novel-tts-label">{t('tts.rate')}</span>
@@ -200,7 +203,7 @@ export function TtsSettingsRows({ sources, surface }: {
           />
           <span className="novel-tts-val">{t('tts.volumeValue', { percent: Math.round(st.volume * 100) })}</span>
         </div>
-        {voices !== null && (
+        {st.listenMode === 'single' && voices !== null && (
           <div className="novel-tts-row">
             <span className="novel-tts-label">{t('tts.voice')}</span>
             <span className="novel-select-wrap">
@@ -250,7 +253,7 @@ export function TtsSettingsRows({ sources, surface }: {
       </div>
 
       <div className="novel-tts-group">
-        <div className="novel-tts-row">
+        {st.listenMode === 'single' ? <div className="novel-tts-row">
           <span className="novel-tts-label">{t('tts.engine')}</span>
           <span className="novel-select-wrap">
             <select
@@ -276,7 +279,7 @@ export function TtsSettingsRows({ sources, surface }: {
             </select>
             <svg className="novel-select-chevron" viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
           </span>
-        </div>
+        </div> : null}
         <div className="novel-tts-row">
           <span className="novel-tts-label">{t('tts.startChapter')}</span>
           <span className="novel-select-wrap">

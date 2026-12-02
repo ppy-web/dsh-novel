@@ -1,5 +1,5 @@
-import { BROWSER_TTS_ENGINE_ID, CORDIS_TTS_ENGINE_ID, TTS_DEFAULTS, TTS_RESERVED_ID_PREFIX } from '../../shared/wire.js'
-import type { SynthesisReceipt, SynthesisRequest, TtsSourceInfo, TtsSourcesView, TtsVoice } from '../../shared/wire.js'
+import { BROWSER_TTS_ENGINE_ID, CORDIS_TTS_ENGINE_ID, STUDIO_TTS_ENGINE_ID, TTS_DEFAULTS, TTS_RESERVED_ID_PREFIX } from '../../shared/wire.js'
+import type { DramaSynthesizeRequest, StudioPreviewRequest, SynthesisReceipt, SynthesisRequest, TtsSourceInfo, TtsSourcesView, TtsVoice } from '../../shared/wire.js'
 import type { FetchedPage, Fetcher } from '../http/fetcher.js'
 import { TtsSynthesisError, redactOutboundError } from '../http/errors.js'
 import { fetchInitOf } from '../http/request.js'
@@ -10,6 +10,8 @@ import { abortReasonOf } from './tts-cancel.js'
 import type { TtsEngineRegistry } from './tts-engines.js'
 import { log } from '../http/log.js'
 import { cordisCacheIdentity } from './tts-cordis.js'
+import { absentStudio, requireStudio, studioRoles } from './tts-studio-cordis.js'
+import type { SpeechStudioGetter } from './tts-studio-cordis.js'
 import { assertAudioContentType, planTtsRequest, ruleCarriesSpeechRate } from './tts-request.js'
 import type { HttpTtsEngine } from '../types.js'
 import { readValue, type ValueSource } from '../sources/value-source.js'
@@ -84,6 +86,7 @@ export interface TtsServiceDeps {
   jsTimeoutMs: ValueSource<number>
   /** cordis 服务读数：**每次用到时重查**（服务可能动态卸装）；缺席 = 该源当前不可用。 */
   speechSynthesis: () => NormalizedSpeechSynthesis | undefined
+  speechStudio?: SpeechStudioGetter
 }
 
 /**
@@ -146,15 +149,69 @@ export class TtsService {
     const plan = target.kind === 'cordis'
       ? this.planCordis(p)
       : await this.planHttp(target.engine, p)
-    const key = ttsCacheKey({ engineId: p.engineId, request: plan.identity, text: p.text })
+    return this.fulfill(p.engineId, p.text, p.rate, plan, signal)
+  }
+
+  studioRoles() { return studioRoles(this.deps.speechStudio ?? absentStudio) }
+
+  async sourcesViewWithStudio(): Promise<TtsSourcesView> {
+    const view = this.sourcesView()
+    const { health } = await this.studioRoles()
+    return { ...view, hostStudio: health }
+  }
+
+  async previewStudioRole(request: StudioPreviewRequest, signal: AbortSignal): Promise<Buffer> {
+    const studio = requireStudio(this.deps.speechStudio ?? absentStudio)
+    return this.studioWork(signal, async () => (await studio.synthesize({ ...request, roleName: request.roleName ?? request.roleId }, signal)).data)
+  }
+
+  private async studioWork<T>(signal: AbortSignal | undefined, run: () => Promise<T>): Promise<T> {
+    try { return await run() }
+    catch (error) {
+      if (signal?.aborted === true) throw abortReasonOf(signal)
+      if (error instanceof TtsSynthesisError) throw error
+      throw new TtsSynthesisError('TTS_UPSTREAM', 'studio-line-synthesis-failed')
+    }
+  }
+
+  async synthesizeDrama(p: DramaSynthesizeRequest, signal?: AbortSignal): Promise<SynthesisReceipt> {
+    signal?.throwIfAborted()
+    const studio = requireStudio(this.deps.speechStudio ?? absentStudio)
+    if (p.archiveTaskId !== undefined) {
+      const taskId = p.archiveTaskId
+      return this.fulfill(STUDIO_TTS_ENGINE_ID, '', p.rate, {
+        identity: JSON.stringify(['archive', p.bookKey, p.chapterIndex, taskId, p.cueIndex]),
+        produce: combined => this.studioWork(combined, async () => ({
+          bytes: await studio.archiveAudio(p.bookKey, p.chapterIndex, taskId, p.cueIndex, combined),
+          mediaType: 'audio/wav', appliedRate: 1,
+        })),
+      }, signal)
+    }
+    const identity = await this.studioWork(signal, () => studio.fingerprint(p, signal))
+    return this.fulfill(STUDIO_TTS_ENGINE_ID, p.text, p.rate, {
+      identity,
+      produce: combined => this.studioWork(combined, async () => {
+        const audio = await studio.synthesize(p, combined)
+        if (audio.voiceFingerprint !== identity || !audio.roleVoiceRateApplied || audio.data.length > TTS_AUDIO_MAX_BYTES) {
+          throw new TtsSynthesisError('TTS_BAD_RESPONSE', 'studio-voice-changed-or-invalid')
+        }
+        return { bytes: audio.data, mediaType: assertAudioContentType(audio.data, audio.contentType), appliedRate: 1 }
+      }),
+    }, signal)
+  }
+
+  private async fulfill(
+    engineId: string, text: string, rate: number, plan: TtsSynthesisPlan, signal: AbortSignal | undefined,
+  ): Promise<SynthesisReceipt> {
+    const key = ttsCacheKey({ engineId, request: plan.identity, text })
     // 命中只读侧车（`appliedRate` 是这份字节的事实）：打不开流，也不拿「引擎此刻能做什么」重算。
     const cached = await this.deps.cache.meta(key)
     // 补速按**这次请求**算，不按第一次写进侧车的那一格：模板不消费语速时键与 rate 无关，同一份字节会被不同倍率重放。
-    if (cached !== null) return { key, playbackRate: residualOf(p.rate, cached.appliedRate) }
+    if (cached !== null) return { key, playbackRate: residualOf(rate, cached.appliedRate) }
     // 查缓存的窗口里被取消：磁盘上的字节是既定事实，但没必要再为一段没人听的内容发一次合成
     if (signal !== undefined && signal.aborted) throw abortReasonOf(signal)
     const synthesized = await this.coalescedProduce(key, plan, signal)
-    return { key: synthesized.key, playbackRate: residualOf(p.rate, synthesized.appliedRate) }
+    return { key: synthesized.key, playbackRate: residualOf(rate, synthesized.appliedRate) }
   }
 
   /** 按缓存键合并同键在途合成（预取与主播放撞车时只发一发上游）；只有所有等待方都退场才真正 abort 上游。 */

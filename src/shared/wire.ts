@@ -274,6 +274,8 @@ export type ListenState = {
   voice: string | null
   rate: number
   volume: number
+  mode?: ListenMode
+  dramaStrategy?: DramaStrategy
 }
 
 /** 书架条目：元数据 + 阅读进度 + 按书听书位置 */
@@ -413,6 +415,11 @@ export const BROWSER_TTS_ENGINE_ID = 'browser:local'
 
 /** 宿主语音服务源的**身份字面量主人**（跨半共享）：它不是注册表引擎，id 由合成面钉死。 */
 export const CORDIS_TTS_ENGINE_ID = 'cordis:speechSynthesis'
+export const STUDIO_TTS_ENGINE_ID = 'cordis:studio'
+
+export const TTS_LISTEN_MODES = ['single', 'drama'] as const
+export type ListenMode = (typeof TTS_LISTEN_MODES)[number]
+export type DramaStrategy = 'auto' | 'heuristic'
 
 /** 朗读源的保留 id：`builtin:` 前缀 + 上面两枚。收下同名注册表 id 会在源清单多出一行必 `TTS_ENGINE_MISSING`
  *  的幽灵源；判据只住这一处（写入口、导入逐条剪除、落盘读口共用）。 */
@@ -422,6 +429,7 @@ export function isReservedTtsEngineId(id: string): boolean {
   return id.startsWith(TTS_RESERVED_ID_PREFIX)
     || id === CORDIS_TTS_ENGINE_ID
     || id === BROWSER_TTS_ENGINE_ID
+    || id === STUDIO_TTS_ENGINE_ID
 }
 
 /** 一段合成的请求：`text` 是一个播放单元；`rate` 是播放语速倍率；`voice` 缺省 = 该源不用音色（缺省音色由源决定，wire 不编 id）。 */
@@ -451,7 +459,136 @@ export type HostSpeechHealth =
 export interface TtsSourcesView {
   sources: TtsSourceInfo[]
   hostSpeech: HostSpeechHealth
+  hostStudio?: HostStudioReadout
 }
+
+export interface HostStudioReadout {
+  state: 'absent' | 'not-ready' | 'ready'
+  reason?: string
+  readyRoleCount?: number
+  hasLlm?: boolean
+  directorModeEnabled?: boolean
+}
+
+export type StudioVoiceGender = 'female' | 'male' | 'neutral'
+export type StudioVoiceAge = 'child' | 'youth' | 'adult' | 'elder'
+
+export interface StudioRoleSummary {
+  id: string
+  name: string
+  color: string
+  provider: string
+  model: string
+  voice: string
+  ready: boolean
+  unavailableReason?: string
+  gender: StudioVoiceGender
+  age: StudioVoiceAge
+  isNarrator: boolean
+}
+
+export interface StudioRolesView {
+  health: HostStudioReadout
+  roles: StudioRoleSummary[]
+  hasVoiceDesign: boolean
+}
+
+export interface StudioPreviewRequest {
+  roleId: string
+  text: string
+  roleName?: string
+  adHocVoiceDesignPrompt?: string
+}
+
+export interface BookCastMember {
+  speakerKey: string
+  displayName: string
+  aliases?: string[]
+  gender?: StudioVoiceGender
+  age?: StudioVoiceAge
+  styleHint?: string
+  roleId: string
+  adHocVoiceDesignPrompt?: string
+  color: string
+  locked?: boolean
+}
+
+export const NARRATOR_SPEAKER_KEY = 'narrator'
+
+export interface BookCastView {
+  bookKey: string
+  revision: number
+  narratorRoleId: string | null
+  members: BookCastMember[]
+  updatedAt: number
+}
+
+export interface BookCastEdit {
+  bookKey: string
+  speakerKey: string
+  roleId?: string | null
+  aliases?: string[]
+}
+
+export interface DramaCue {
+  index: number
+  paragraphIndex: number
+  speakerKey: string
+  roleName: string
+  roleId: string
+  adHocVoiceDesignPrompt?: string
+  roleColor: string
+  text: string
+  speechInstruction?: string
+  pauseAfterMs: number
+  fallback?: boolean
+  archive?: { taskId: string; lineIndex: number }
+}
+
+export interface DramaChapterRequest {
+  sourceId: string
+  bookKey: string
+  chapterIndex: number
+  strategy: DramaStrategy
+}
+
+export interface DramaAdaptRequest extends DramaChapterRequest {
+  fromParagraph: number
+  archive?: boolean
+}
+
+export type DramaSynthesizeRequest = {
+  bookKey: string
+  chapterIndex: number
+  cueIndex: number
+  rate: number
+} & ({
+  roleId: string
+  roleName: string
+  text: string
+  speechInstruction?: string
+  adHocVoiceDesignPrompt?: string
+  archiveTaskId?: never
+} | { archiveTaskId: string })
+
+export interface DramaArchiveReceipt {
+  scriptId: string
+  taskId: string
+  title: string
+  lineCount: number
+}
+
+export interface DramaArchiveInfo {
+  taskId: string
+  title: string
+}
+
+export type DramaAdaptationEvent =
+  | { type: 'cast'; cast: BookCastView }
+  | { type: 'cue'; cue: DramaCue }
+  | { type: 'degraded'; reason: string }
+  | { type: 'done'; totalCues: number }
+  | { type: 'error'; code: string }
 
 /** 引擎源清单的一行（`TtsService.sources`）。清单只列此刻可用的源；不可用/缺席不出现，不灰着造禁用态
  *  （客户端给「宿主服务未安装」补的行是本地展示，不属本契约）。`name` 只属于订阅数据（`kind:'http'` 带订阅自己的
@@ -667,6 +804,15 @@ export const SEG = {
   synthesize: 'synthesize',
   engines: 'engines',
   audio: 'audio',
+  studio: 'studio',
+  roles: 'roles',
+  preview: 'preview',
+  drama: 'drama',
+  cast: 'cast',
+  adapt: 'adapt',
+  recast: 'recast',
+  archive: 'archive',
+  archiveStatus: 'archive-status',
 } as const
 
 /** HTTP 方法：路由身份的第二条腿。与 path 同源，别再散到 dispatch 与客户端调用点两处。 */
@@ -744,6 +890,15 @@ export const ROUTES = {
   ttsEnginesImport: route('POST', SEG.tts, SEG.engines, SEG.import),
   /** 音频读口：query 键 `key`（32 位 hex，不走路径段）；未知/过期 key 在发头前 404，不是空音频。 */
   ttsAudio: route('GET', SEG.tts, SEG.audio),
+  ttsStudioRoles: route('GET', SEG.tts, SEG.studio, SEG.roles),
+  ttsStudioPreview: route('POST', SEG.tts, SEG.studio, SEG.preview),
+  ttsDramaCast: route('GET', SEG.tts, SEG.drama, SEG.cast),
+  ttsDramaCastPut: route('PUT', SEG.tts, SEG.drama, SEG.cast),
+  ttsDramaAdapt: route('POST', SEG.tts, SEG.drama, SEG.adapt),
+  ttsDramaRecast: route('POST', SEG.tts, SEG.drama, SEG.recast),
+  ttsDramaSynthesize: route('POST', SEG.tts, SEG.drama, SEG.synthesize),
+  ttsDramaArchive: route('POST', SEG.tts, SEG.drama, SEG.archive),
+  ttsDramaArchiveStatus: route('GET', SEG.tts, SEG.drama, SEG.archiveStatus),
 } as const
 
 /** 参数操作：方法与路径构造同住一行；id 是注册表 uuid（无需编码），bookKey 是 URL / local:<uuid>，必须编码。 */
@@ -806,6 +961,7 @@ export const PARAMS = {
   kind: 'kind',
   /** 合成音频读口的缓存键（合成回执的 `key`；32 位 hex，照本地读口用 query 不走路径段） */
   key: 'key',
+  bookKey: 'bookKey',
 } as const
 
 /** query 序列化：编码 + 去 undefined/null（null = 键缺席，与 wire 可空口径一致） */
@@ -859,6 +1015,10 @@ export const queries = {
   /** 合成音频读口：`key` 是合成回执里那枚缓存键（不透明串，编码后当查询参数） */
   ttsAudio: (p: { key: string }): string =>
     `${ROUTES.ttsAudio.path}?${encodeQuery({ [PARAMS.key]: p.key })}`,
+  ttsDramaCast: (bookKey: string): string =>
+    `${ROUTES.ttsDramaCast.path}?${encodeQuery({ [PARAMS.bookKey]: bookKey })}`,
+  ttsDramaArchiveStatus: (p: Omit<DramaChapterRequest, 'strategy'>): string =>
+    `${ROUTES.ttsDramaArchiveStatus.path}?${encodeQuery({ [PARAMS.bookKey]: p.bookKey, [PARAMS.sourceId]: p.sourceId, [PARAMS.index]: p.chapterIndex })}`,
 } as const
 
 /**
@@ -907,6 +1067,19 @@ export const BODY = {
   voice: 'voice',
   rate: 'rate',
   volume: 'volume',
+  mode: 'mode',
+  dramaStrategy: 'dramaStrategy',
+  speakerKey: 'speakerKey',
+  roleId: 'roleId',
+  roleName: 'roleName',
+  aliases: 'aliases',
+  fromParagraph: 'fromParagraph',
+  strategy: 'strategy',
+  archive: 'archive',
+  archiveTaskId: 'archiveTaskId',
+  cueIndex: 'cueIndex',
+  adHocVoiceDesignPrompt: 'adHocVoiceDesignPrompt',
+  speechInstruction: 'speechInstruction',
   runLogin: 'runLogin',
   loginAction: 'loginAction',
   cookies: 'cookies',
@@ -1006,6 +1179,8 @@ export const bodies = {
       [BODY.voice]: p.voice,
       [BODY.rate]: p.rate,
       [BODY.volume]: p.volume,
+      ...(p.mode === undefined ? {} : { [BODY.mode]: p.mode }),
+      ...(p.dramaStrategy === undefined ? {} : { [BODY.dramaStrategy]: p.dramaStrategy }),
     } }),
   /** ④ patch 形态=对在架书打补丁：字段缺省/null 一律不出现在 body（缺席键保值——回写 totalChapters 只发一个字段）。取舍同走 `pickShelfMeta`。 */
   shelfPatch: (p: ShelfMetaPatch): Record<string, unknown> =>
@@ -1017,6 +1192,12 @@ export const bodies = {
     [BODY.rate]: p.rate,
     ...(p.voice === undefined ? {} : { [BODY.voice]: p.voice }),
   }),
+  ttsStudioPreview: (p: StudioPreviewRequest): Record<string, unknown> => ({ ...p }),
+  ttsDramaCastPut: (p: BookCastEdit): Record<string, unknown> => ({ ...p }),
+  ttsDramaAdapt: (p: DramaAdaptRequest): Record<string, unknown> => ({ ...p }),
+  ttsDramaRecast: (p: DramaChapterRequest): Record<string, unknown> => ({ ...p }),
+  ttsDramaSynthesize: (p: DramaSynthesizeRequest): Record<string, unknown> => ({ ...p }),
+  ttsDramaArchive: (p: DramaChapterRequest): Record<string, unknown> => ({ ...p }),
   /** ⑥ 引擎订阅导入：两条来路恰写一位；「恰一」的裁决归读口，构造器只落位在场的那位。 */
   ttsEnginesImport: (p: { json?: string; url?: string }): Record<string, unknown> => ({
     ...(p.json === undefined ? {} : { [BODY.json]: p.json }),
@@ -1083,6 +1264,27 @@ export interface ShelfPutFields {
   patch: ShelfMetaPatch | null
   progress: { chapterIndex: number; offsetRatio: number } | null
   listen: ListenState | null
+}
+
+export function isDramaStrategy(value: unknown): value is DramaStrategy {
+  return value === 'auto' || value === 'heuristic'
+}
+
+function readIndex(body: Record<string, unknown> | null, key: string): number {
+  const index = body?.[key]
+  if (typeof index !== 'number' || !Number.isSafeInteger(index) || index < 0) bodyBad(`body.${key} 需为非负整数`)
+  return index
+}
+
+function readDramaChapter(body: Record<string, unknown> | null): DramaChapterRequest {
+  const strategy = body?.[BODY.strategy] ?? 'auto'
+  if (!isDramaStrategy(strategy)) bodyBad(`body.${BODY.strategy} 需为 auto 或 heuristic`)
+  return {
+    sourceId: readRequiredText(body, PARAMS.sourceId),
+    bookKey: readRequiredText(body, PARAMS.bookKey),
+    chapterIndex: readIndex(body, BODY.chapterIndex),
+    strategy,
+  }
 }
 
 export const readBodies = {
@@ -1174,6 +1376,8 @@ export const readBodies = {
     const p = progress !== null && typeof progress === 'object' ? progress as Record<string, unknown> : null
     const listen = b[BODY.listen]
     const l = listen !== null && typeof listen === 'object' ? listen as Record<string, unknown> : null
+    const mode = l?.[BODY.mode]
+    const dramaStrategy = l?.[BODY.dramaStrategy]
     // 可空位（引擎/音色）必须是在场的 `string | null`；缺键不是 null——形状不完整回 null 事实，由 dispatch 落 400。
     const nullableText = (v: unknown): v is string | null => v === null || typeof v === 'string'
     return {
@@ -1196,6 +1400,8 @@ export const readBodies = {
             voice: l[BODY.voice] as string | null,
             rate: l[BODY.rate] as number,
             volume: l[BODY.volume] as number,
+            ...(mode === 'single' || mode === 'drama' ? { mode } : {}),
+            ...(isDramaStrategy(dramaStrategy) ? { dramaStrategy } : {}),
           }
         : null,
     }
@@ -1208,6 +1414,54 @@ export const readBodies = {
     if (typeof rate !== 'number' || !Number.isFinite(rate)) bodyBad(`body.${BODY.rate} 需为有限 number`)
     const voice = readOptionalText(body, BODY.voice)
     return { engineId, text, rate, ...(voice === undefined ? {} : { voice }) }
+  },
+  ttsStudioPreview: (body: Record<string, unknown> | null): StudioPreviewRequest => {
+    const roleName = readOptionalText(body, BODY.roleName)
+    const adHocVoiceDesignPrompt = readOptionalText(body, BODY.adHocVoiceDesignPrompt)
+    return {
+      roleId: readRequiredText(body, BODY.roleId), text: readRequiredText(body, BODY.text),
+      ...(roleName === undefined ? {} : { roleName }),
+      ...(adHocVoiceDesignPrompt === undefined ? {} : { adHocVoiceDesignPrompt }),
+    }
+  },
+  ttsDramaCastPut: (body: Record<string, unknown> | null): BookCastEdit => {
+    const raw = body?.[BODY.aliases]
+    if (raw !== undefined && (!Array.isArray(raw) || raw.length > 20
+      || !raw.every((alias: unknown): alias is string => typeof alias === 'string' && alias.trim() !== '' && alias.length <= 60))) {
+      bodyBad(`body.${BODY.aliases} 需为至多 20 个非空名称`)
+    }
+    const roleId = body?.[BODY.roleId] === null ? null : readOptionalText(body, BODY.roleId)
+    return {
+      bookKey: readRequiredText(body, PARAMS.bookKey), speakerKey: readRequiredText(body, BODY.speakerKey),
+      ...(roleId === undefined ? {} : { roleId }),
+      ...(raw === undefined ? {} : { aliases: raw }),
+    }
+  },
+  ttsDramaAdapt: (body: Record<string, unknown> | null): DramaAdaptRequest => {
+    const archive = body?.[BODY.archive]
+    if (archive !== undefined && typeof archive !== 'boolean') bodyBad(`body.${BODY.archive} 需为 boolean`)
+    return { ...readDramaChapter(body), fromParagraph: readIndex(body, BODY.fromParagraph), ...(archive === undefined ? {} : { archive }) }
+  },
+  ttsDramaRecast: readDramaChapter,
+  ttsDramaArchive: readDramaChapter,
+  ttsDramaSynthesize: (body: Record<string, unknown> | null): DramaSynthesizeRequest => {
+    const rate = body?.[BODY.rate]
+    if (typeof rate !== 'number' || !Number.isFinite(rate) || rate < TTS_RATE.min || rate > TTS_RATE.max) bodyBad(`body.${BODY.rate} 超出听书倍速范围`)
+    const common = {
+      bookKey: readRequiredText(body, PARAMS.bookKey),
+      chapterIndex: readIndex(body, BODY.chapterIndex),
+      cueIndex: readIndex(body, BODY.cueIndex),
+      rate,
+    }
+    const archiveTaskId = readOptionalText(body, BODY.archiveTaskId)
+    if (archiveTaskId !== undefined) return { ...common, archiveTaskId }
+    const speechInstruction = readOptionalText(body, BODY.speechInstruction)
+    const adHocVoiceDesignPrompt = readOptionalText(body, BODY.adHocVoiceDesignPrompt)
+    return {
+      ...common, roleId: readRequiredText(body, BODY.roleId), roleName: readRequiredText(body, BODY.roleName), text: readRequiredText(body, BODY.text),
+      ...(speechInstruction === undefined ? {} : { speechInstruction }),
+      ...(adHocVoiceDesignPrompt === undefined ? {} : { adHocVoiceDesignPrompt }),
+    }
   },
   /** 引擎订阅导入：恰带一条来路；两条都给或都没有都不替调用方挑（URL 支必须是 http(s)，file:/data: 不是订阅）。 */
   ttsEnginesImport: (body: Record<string, unknown> | null): { json: string } | { url: string } => {

@@ -137,6 +137,11 @@ export class BytesOutput implements BytesListenOutput {
     if (element !== null) element.volume = volume
   }
 
+  setPlaybackRate(rate: number): void {
+    const element = this.slots[this.active]
+    if (element !== null) element.playbackRate = rate
+  }
+
   preload(key: string): void {
     const slot = otherSlot(this.active)
     const element = this.ensure(slot)

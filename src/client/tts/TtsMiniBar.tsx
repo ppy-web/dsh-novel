@@ -261,7 +261,8 @@ export function TtsMiniBar({ focusPanel, withStyles = true }: TtsMiniBarProps): 
         </div>
       ) : (
         <TtsMiniPanel
-          sources={sources}
+          sources={sources?.sources ?? null}
+          studio={sources?.hostStudio}
           settingsOpen={settingsOpen}
           onToggleSettings={toggleSettings}
           onCloseSettings={closeSettings}

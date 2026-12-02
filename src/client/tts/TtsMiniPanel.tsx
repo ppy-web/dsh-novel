@@ -1,6 +1,6 @@
 import type { KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent, ReactNode } from 'react'
 import { useEffect, useRef, useState } from 'react'
-import type { TtsSourceInfo } from '../../shared/wire.js'
+import type { HostStudioReadout, TtsSourceInfo } from '../../shared/wire.js'
 import { useCopy } from '../copy/index.js'
 import { useStore } from '../app/store.js'
 import { lineOf, listenFaceOf, miniSegmentLabel, rateLabel } from './listen-readout.js'
@@ -10,6 +10,7 @@ import { pushError } from '../app/transient.js'
 import { skipParagraph, stopListening, ttsPlayer } from './player.js'
 import { ttsErrorMessage } from './tts-error.js'
 import { SETTINGS_ICON, TtsSettingsNote, TtsSettingsPanel, TtsSettingsRows } from './TtsSettings.js'
+import { DramaPlaybackNotice } from './DramaSpeaker.js'
 
 /**
  * 展开形态：顶行身份钮 + 设置钮 / 正文区 / 运输行 / 底行读数（`ADR-0079` / `ADR-0080`）。
@@ -21,6 +22,7 @@ import { SETTINGS_ICON, TtsSettingsNote, TtsSettingsPanel, TtsSettingsRows } fro
  */
 export interface TtsMiniPanelProps {
   sources: TtsSourceInfo[] | null
+  studio?: HostStudioReadout | undefined
   settingsOpen: boolean
   onToggleSettings: () => void
   onCloseSettings: () => void
@@ -34,13 +36,15 @@ export interface TtsMiniPanelProps {
 }
 
 export function TtsMiniPanel({
-  sources, settingsOpen, onToggleSettings, onCloseSettings, onCollapse, onBackToReader,
+  sources, studio, settingsOpen, onToggleSettings, onCloseSettings, onCollapse, onBackToReader,
   onDragPointerDown, onHeaderKeyDown, onSettingsContentHeight,
 }: TtsMiniPanelProps): ReactNode {
   const t = useCopy()
   const st = useStore(ttsPlayer)
   const face = listenFaceOf(st)
-  const line = lineOf(st)
+  const line = st.activeSpeaker?.cueText ?? lineOf(st)
+  const speaker = st.activeSpeaker?.speakerKey
+  const dramaStatus = st.dramaStatus
   const timer = useTimerReadout(st, t)
   const bodyRef = useRef<HTMLDivElement | null>(null)
   const rootRef = useRef<HTMLDivElement | null>(null)
@@ -61,7 +65,7 @@ export function TtsMiniPanel({
     const observer = new ResizeObserver(measure)
     observer.observe(el)
     return () => { observer.disconnect() }
-  }, [line])
+  }, [line, speaker, dramaStatus])
 
   // 设置弹层的内容实测高：量不到（无布局宿主 / 还没挂上）就报 null，翻转判据回退常量。
   // 弹层自身有 `max-height: 60vh`，量的是自然内容高（scrollHeight），取小那一档由判据做。
@@ -117,6 +121,7 @@ export function TtsMiniPanel({
         data-drag="1"
         onPointerDown={onDragPointerDown}
       >
+        <DramaPlaybackNotice state={st} />
         {line === null ? t('tts.emptyChapter') : line}
         {truncated && line !== null
           ? (
@@ -181,7 +186,7 @@ export function TtsMiniPanel({
         : null}
       {settingsOpen && (
         <TtsSettingsPanel label={t('tts.settings')} onClose={onCloseSettings}>
-          <TtsSettingsRows sources={sources} surface="float" />
+          <TtsSettingsRows sources={sources} studio={studio} surface="float" />
           <TtsSettingsNote />
         </TtsSettingsPanel>
       )}

@@ -383,6 +383,10 @@ _唯一实现_: `shared/chapter-text.ts` 的 `normalizeChapterText`（`chapterCo
 
 ### 听书
 
+**本书角色表**：一本书内人物、别名与录音棚角色的持久绑定。手动换音色后锁定该绑定。_唯一实现_：`src/services/tts/book-cast.ts` 的 `BookCastRegistry`。
+
+**多角色台词**：原文一段内的旁白或对白片段，带说话人和停顿，播放到同段下一句时沿用原文段号。_唯一实现_：`src/shared/wire.ts` 的 `DramaCue`。
+
 **播放单元（play unit）**:
 听书一次交给合成服务（或一次交给平台开口）的最小正文单位：由正文投影按 `\n` 切段、逐段 trim，滤掉空段与纯空白 / 标点 / 符号段；超过上限（`PLAY_UNIT_MAX`，按 code point 计）的段再按全角句读二次切开，分隔符留在前一片末尾。切分只动边界不动字，`join` 回来等于原段。屏上「第 N 段」与这批单元的对位由同住一处的投影给出。
 _唯一实现_: `shared/chapter-text.ts` 的 `splitParagraphs` / `PLAY_UNIT_MAX`；起段号 `playUnitStarts` / `playUnitStartsByNode`。 _Avoid_: 段落、句子、在视图里逐行数单元。

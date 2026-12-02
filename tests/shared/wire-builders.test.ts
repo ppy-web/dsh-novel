@@ -68,6 +68,15 @@ const ROUTE_IDENTITIES = {
   ttsEngines: { method: 'GET', path: 'tts/engines' },
   ttsEnginesImport: { method: 'POST', path: 'tts/engines/import' },
   ttsAudio: { method: 'GET', path: 'tts/audio' },
+  ttsStudioRoles: { method: 'GET', path: 'tts/studio/roles' },
+  ttsStudioPreview: { method: 'POST', path: 'tts/studio/preview' },
+  ttsDramaCast: { method: 'GET', path: 'tts/drama/cast' },
+  ttsDramaCastPut: { method: 'PUT', path: 'tts/drama/cast' },
+  ttsDramaAdapt: { method: 'POST', path: 'tts/drama/adapt' },
+  ttsDramaRecast: { method: 'POST', path: 'tts/drama/recast' },
+  ttsDramaSynthesize: { method: 'POST', path: 'tts/drama/synthesize' },
+  ttsDramaArchive: { method: 'POST', path: 'tts/drama/archive' },
+  ttsDramaArchiveStatus: { method: 'GET', path: 'tts/drama/archive-status' },
 } as const
 
 const PARAM_IDENTITIES = {
@@ -84,8 +93,8 @@ const PARAM_IDENTITIES = {
 } as const
 
 describe('路由表计数钉死（总数只有一个家，别处不许手写）', () => {
-  it('静态路由 36 条、参数操作 9 条', () => {
-    expect(Object.keys(ROUTES)).toHaveLength(36)
+  it('静态路由 45 条、参数操作 9 条', () => {
+    expect(Object.keys(ROUTES)).toHaveLength(45)
     expect(Object.keys(paramOps)).toHaveLength(9)
   })
 
@@ -335,9 +344,23 @@ describe('漂移守卫', () => {
 })
 
 describe('写路由 body：构造器与读口同源（wire 单点承诺的另一半）', () => {
-  it('body 构造器计数钉死：20 个构造器对 14 条 shape（书架四形态共一条判别读口），加路由必须加一对', () => {
-    expect(Object.keys(bodies)).toHaveLength(20)
-    expect(Object.keys(readBodies)).toHaveLength(14)
+  it('body 构造器计数钉死：26 个构造器对 20 条 shape（书架四形态共一条判别读口），加路由必须加一对', () => {
+    expect(Object.keys(bodies)).toHaveLength(26)
+    expect(Object.keys(readBodies)).toHaveLength(20)
+  })
+
+  it('多角色写口保留位置、换角与归档的两种合成来源', () => {
+    const scene = { bookKey: 'local:book', sourceId: LOCAL_SOURCE_ID, chapterIndex: 3, strategy: 'heuristic' as const }
+    const adapt = { ...scene, fromParagraph: 4, archive: true }
+    const edit = { bookKey: scene.bookKey, speakerKey: 'lin', roleId: 'role-1', aliases: ['小林'] }
+    const recorded = { bookKey: scene.bookKey, chapterIndex: 3, cueIndex: 1, archiveTaskId: 'task', rate: 1.5 }
+    const preview = { roleId: 'role-1', text: '试听' }
+    expect(readBodies.ttsDramaAdapt(bodies.ttsDramaAdapt(adapt))).toEqual(adapt)
+    expect(readBodies.ttsDramaRecast(bodies.ttsDramaRecast(scene))).toEqual(scene)
+    expect(readBodies.ttsDramaArchive(bodies.ttsDramaArchive(scene))).toEqual(scene)
+    expect(readBodies.ttsDramaCastPut(bodies.ttsDramaCastPut(edit))).toEqual(edit)
+    expect(readBodies.ttsDramaSynthesize(bodies.ttsDramaSynthesize(recorded))).toEqual(recorded)
+    expect(readBodies.ttsStudioPreview(bodies.ttsStudioPreview(preview))).toEqual(preview)
   })
 
   it('每条 shape 都能 round-trip：构造器产的东西，读口原样收回来', () => {
